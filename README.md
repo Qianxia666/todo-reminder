@@ -1,809 +1,500 @@
-# 飞书任务提醒
+<p align="right"><a href="#简体中文">简体中文</a> | <a href="#english">English</a></p>
 
-> 一个装在自己电脑上的任务提醒小工具：把要做的事记下来，到时间自动发飞书消息提醒你。
+# todo-reminder
 
-不用注册账号，不用买服务器，任务数据保存在本机。页面简单，适合个人使用，也适合小团队放在内网共用。
+> 自托管待办清单 + 飞书机器人定时提醒：SQLite 单文件存储，单进程调度，`docker compose up -d` 即可运行。
 
-如果你没有部署过网页项目，建议直接从 [方式一：本机运行](#方式一本机运行) 开始，按顺序复制命令即可。
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)](requirements.txt)
+[![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
+[![CI](https://github.com/Qianxia666/todo-reminder/actions/workflows/ci.yml/badge.svg)](https://github.com/Qianxia666/todo-reminder/actions/workflows/ci.yml)
 
-## 目录
+<a id="简体中文"></a>
 
-- [这个工具能做什么](#这个工具能做什么)
-- [部署前准备](#部署前准备)
-- [方式一：本机运行](#方式一本机运行)
-- [方式二：Docker 部署](#方式二docker-部署)
-- [方式三：局域网访问](#方式三局域网访问)
-- [部署完成检查清单](#部署完成检查清单)
-- [日常使用](#日常使用)
-- [提醒规则](#提醒规则)
-- [配置说明](#配置说明)
-- [数据备份与升级](#数据备份与升级)
-- [常见问题](#常见问题)
-- [项目结构](#项目结构)
-- [运行测试](#运行测试)
-- [API 速览](#api-速览)
-- [安全建议](#安全建议)
+## 简体中文
 
-## 这个工具能做什么
+### 项目简介
 
-| 能力 | 说明 |
-| --- | --- |
-| 任务管理 | 新建、编辑、删除任务；支持标题、备注、开始时间与可选截止时间 |
-| 时间模式 | 开始/截止时间均可选择「具体时间」或「全天」 |
-| 三类提醒 | 开始提醒、截止前 N 分钟提醒、每日固定时间提醒 |
-| 飞书推送 | 配置机器人 Webhook 后自动发送纯文本消息，支持一键测试连通性 |
-| 双视图 | 「任务管理」工作台与「时间线」总览页面 |
-| 本地存储 | SQLite 自动建表、自动兼容旧版数据库，无需手工迁移 |
-| 时区一致 | 后端存储、提醒计算与前端展示统一使用北京时间 |
+一个面向个人与小团队的自托管提醒服务：把待办写进网页，后台线程每 30 秒扫描一次 SQLite，到期后通过飞书自定义机器人 Webhook 推送纯文本消息。没有账号体系，也不需要自备云服务器；任务与设置都保存在一个 SQLite 文件里，默认只监听 `127.0.0.1:8000`。
 
-页面入口：
+### 核心特性
 
-| 页面 | 地址 | 用途 |
-| --- | --- | --- |
-| 任务管理 | `http://127.0.0.1:8000/` | 新建任务、编辑任务、配置提醒 |
-| 时间线 | `http://127.0.0.1:8000/tasks` | 按开始时间查看全部任务 |
-| 接口文档 | 不对外暴露 | `/docs`、`/redoc`、`/openapi.json` 一律 404；接口契约见 `app/models.py` 类型标注与 `tests/test_api.py` |
+- **三类提醒** — 任务开始时提醒、截止前 N 分钟提醒（`1`–`10080`，默认 `30`）、任务有效期内每天固定时间提醒（默认 `09:00`），三类互相独立。
+- **轮询 + 认领去重** — 后台线程每 30 秒执行一轮；发送前在 `reminder_claims` 表按 `(task_id, type, key)` 原子认领，带 UUID token 与默认 90 秒 TTL，避免同一提醒被重复推送。
+- **有界重试与熔断** — 单条推送按 `5s → 10s → 20s …` 指数退避（上限 60 秒、最多 5 次尝试、等待总预算 60 秒），且被认领 TTL 二次收紧；连续 3 条彻底失败后静默 900 秒，期间只写本地日志。
+- **飞书签名校验** — 配置 `TODO_FEISHU_WEBHOOK_SECRET` 后，每条推送在发送时生成 `timestamp` 与 HMAC-SHA256 `sign`，签名时间戳不复用任务计划时间。
+- **Webhook 出网白名单** — 默认仅允许 HTTPS 与 `open.feishu.cn` / `open.larksuite.com`，官方域名还要求 `/open-apis/bot/v2/hook/` 路径；拒绝内网/环回/保留 IP 字面量、URL 内嵌凭据与 fragment，不跟随重定向，响应体最多读 64 KiB。
+- **两种鉴权模式** — `TODO_API_TOKEN` 为空时使用同源 CSRF 双提交（`todo_csrf` cookie + `X-CSRF-Token` 头）；有值时全部 `/api/*` 必须携带 `Authorization: Bearer` 或 `X-API-Token`，比较走 `hmac.compare_digest`。
+- **统一北京时间** — 存储、调度、比较与前端展示统一使用 `Asia/Shanghai`；无时区的输入按北京时间解释，全天任务归一为 `00:00` / `23:59`，与宿主机时区无关。
+- **零构建前端** — `static/` 下是原生 HTML / CSS / ES Module，无打包步骤；`/` 为任务管理工作台，`/tasks` 为按开始时间排序的时间线。
+- **Docker 与自动迁移** — 镜像基于 `python:3.11-slim`，以 uid 10001 非 root 运行，数据卷挂在 `/app/app/data`；SQLite 启动时按 `SCHEMA_VERSION = 2` 自动补列、补索引，不丢旧数据。
 
-## 部署前准备
+### 工作原理
 
-开始之前，请确认：
-
-- 有一台可以正常上网的电脑，Windows、macOS 或 Linux 都可以。
-- 有权限在这台电脑上安装软件（Python 或 Docker）。
-- 如果需要飞书提醒，准备一个飞书群，并且你有添加群机器人的权限。
-- 知道怎么打开终端（命令行）。不会也没关系，下面会一步一步说明。
-
-不需要准备：公网 IP、域名、云服务器。
-
-> **重要提醒**：提醒是由运行在这台电脑上的程序发出的。电脑关机、休眠或程序退出后，提醒会暂停。如果希望长期稳定运行，建议使用一台常开的小主机，或者部署到云服务器。
-
-## 方式一：本机运行
-
-适合第一次接触这个项目、想先在自己电脑上试用的用户。Windows、macOS、Linux 都可以，按步骤操作即可。
-
-### 第 1 步：安装 Python
-
-项目需要 **Python 3.11 或 3.12**。推荐这两个版本，因为项目依赖和 Docker 镜像都以 3.11 为基准；过新的 Python 版本可能暂时没有可用的依赖包。
-
-**Windows**
-
-1. 打开 <https://www.python.org/downloads/>。
-2. 下载 Python 3.12 的 Windows 安装包。
-3. 运行安装包，安装时务必勾选 **Add python.exe to PATH**，然后点击 Install Now。
-4. 安装完成后打开 PowerShell，输入：
-
-   ```powershell
-   python --version
-   ```
-
-   看到类似 `Python 3.12.x` 就说明安装成功。
-5. 如果提示找不到 `python`，尝试：
-
-   ```powershell
-   py --version
-   ```
-
-**macOS**
-
-1. 打开 <https://www.python.org/downloads/> 下载 macOS 安装包并安装。
-2. 或者使用 Homebrew 安装：
-
-   ```bash
-   brew install python@3.12
-   ```
-
-3. 打开「终端」，输入：
-
-   ```bash
-   python3 --version
-   ```
-
-**Linux（以 Ubuntu / Debian 为例）**
-
-```bash
-sudo apt update
-sudo apt install -y python3 python3-venv python3-pip
-python3 --version
+```mermaid
+flowchart LR
+    A["创建 / 修改任务<br/>POST 或 PUT /api/tasks"] --> B["SQLite：tasks 表"]
+    B --> C["提醒线程每 30s 开始一轮<br/>expire_stale_notifications()"]
+    C --> D["list_tasks_for_reminders()"]
+    D --> E{"已到期且未发送?"}
+    E -->|"否"| C
+    E -->|"是"| F["claim_notification_with_token()<br/>写入 reminder_claims，TTL 90s"]
+    F --> G["组装 text 消息<br/>可选 HMAC-SHA256 签名"]
+    G --> H["POST 白名单 Webhook<br/>不跟随重定向，64 KiB 上限"]
+    H --> I{"HTTP 小于 400<br/>且业务码为 0?"}
+    I -->|"是"| J["complete_notification()<br/>置位 notified 标志"]
+    I -->|"否"| K{"仍在重试预算内?"}
+    K -->|"是"| H
+    K -->|"否"| L["release_notification_claim()<br/>连续失败达阈值则熔断静默"]
+    J --> C
+    L --> C
 ```
 
-> Windows 通常使用 `python` 或 `py` 命令；macOS / Linux 通常使用 `python3`。下面命令按 Windows 编写，macOS / Linux 用户把 `python` 换成 `python3` 即可。
+每轮调度先退休过期提醒，再读取候选任务：
 
-### 第 2 步：下载项目
+| 类型 | 触发条件 | 次数 |
+| --- | --- | --- |
+| 开始提醒 | `now >= start_at` 且 `start_notified = 0` | 每任务 1 次 |
+| 截止提醒 | 存在 `end_at`，`now >= end_at - 提前分钟数`，且 `end_notified = 0` | 每任务 1 次 |
+| 每日提醒 | 开启 `daily_reminder`，已过 `start_at`，未超过 `end_at`，已到当日设定时间，且 `last_daily_notified` 不是今天 | 每天 1 次 |
 
-**情况 A：电脑上已经安装了 Git**
+几个实现细节：
 
-打开终端，执行：
+- 开始/截止提醒若已错过超过 `TODO_STALE_REMINDER_WINDOW_SECONDS`（默认 3600 秒），会被标记为已处理而不是补发，避免停机后集中轰炸；每日提醒本身以截止时间为上界，不做额外过期处理。
+- 修改开始或截止时间会重置对应标志并清理该类提醒的旧认领；任一时间变化或切换每日提醒都会重置 `last_daily_notified`。每日认领 key 绑定当时的日程快照，改期后旧 key 不再匹配。
+- 失败时释放认领，下一轮可再次尝试；发送成功但进程在写回标志前崩溃，认领过期后仍可能重发一次，因此语义是 at-least-once。
+
+### 快速开始
+
+#### Docker（推荐）
 
 ```bash
 git clone https://github.com/Qianxia666/todo-reminder.git
 cd todo-reminder
-```
-
-**情况 B：没有安装 Git**
-
-1. 打开项目页面 <https://github.com/Qianxia666/todo-reminder>。
-2. 点击绿色的 **Code** 按钮，选择 **Download ZIP**。
-3. 解压下载的压缩包。
-4. 打开终端并进入解压后的项目文件夹。
-
-不会进入文件夹时，可以这样做：
-
-- **Windows**：打开项目文件夹，在空白处按住 `Shift` 再点右键，选择「在此处打开 PowerShell 窗口」；Windows 11 可直接选择「在终端中打开」。
-- **macOS**：打开「终端」，输入 `cd `（注意 `cd` 后面有一个空格），把项目文件夹拖进终端窗口，再按回车。
-- **Linux**：在文件管理器中右键项目文件夹，选择「在终端中打开」。
-
-进入文件夹后，确认位置是否正确：
-
-```bash
-dir     # Windows
-ls      # macOS / Linux
-```
-
-应该能看到 `README.md`、`app`、`static`、`requirements.txt` 等内容。
-
-### 第 3 步：创建并激活虚拟环境
-
-虚拟环境相当于给这个项目单独准备一个 Python 工具箱，不会影响电脑里其他 Python 程序。
-
-**Windows PowerShell**
-
-```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-```
-
-如果 `python` 命令不可用，把第一行换成：
-
-```powershell
-py -3 -m venv .venv
-```
-
-激活成功后，命令行最前面会出现 `(.venv)`。
-
-如果 PowerShell 提示「无法加载文件，因为在此系统上禁止运行脚本」，先执行：
-
-```powershell
-Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
-```
-
-然后再次执行 `.venv\Scripts\Activate.ps1`。
-
-**Windows CMD（命令提示符）**
-
-```bat
-python -m venv .venv
-.venv\Scripts\activate.bat
-```
-
-**macOS / Linux**
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-```
-
-激活成功后，命令行最前面会出现 `(.venv)`。
-
-> Linux 如果提示缺少 venv，请先安装：`sudo apt install python3-venv`。
->
-> 以后每次重新打开终端，都要先进入项目文件夹并重新激活虚拟环境。
-
-### 第 4 步：安装依赖
-
-确认命令行前面有 `(.venv)`，然后执行：
-
-```bash
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
-
-安装成功的标志是最后出现 `Successfully installed ...`。
-
-如果下载速度很慢或超时，可以换用国内镜像源：
-
-```bash
-pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
-```
-
-### 第 5 步：启动服务
-
-在项目文件夹中执行：
-
-```bash
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-
-启动成功后，终端会显示类似内容：
-
-```text
-INFO: Started server process [...]
-INFO: Application startup complete.
-INFO: Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
-```
-
-看到最后一行就说明服务已经启动。
-
-- **不要关闭这个终端窗口**，关闭窗口等于停止服务。
-- 需要停止服务时，在终端里按 `Ctrl + C`。
-- 不要同时启动两个相同的服务，否则会遇到端口占用问题。
-
-### 第 6 步：打开网页并使用
-
-打开浏览器，访问：
-
-```text
-http://127.0.0.1:8000
-```
-
-应该能看到「任务与提醒」页面。第一次使用时：
-
-1. 在「新建任务」中填写任务标题，例如「准备周会资料」。
-2. 选择开始时间，可以选「具体时间」或「全天」。
-3. 如果需要截止提醒，再填写截止时间。
-4. 需要每天提醒时，打开「每日提醒」开关。
-5. 点击「保存任务」。
-6. 刷新页面，任务仍然存在，说明数据保存成功。
-
-### 第 7 步：配置飞书机器人
-
-如果只需要本地任务管理，可以跳过这一步；需要飞书推送时再配置。
-
-1. 在飞书群聊中打开「群设置」→「群机器人」→「添加机器人」→「自定义机器人」。
-2. 按提示创建机器人，复制生成的 Webhook 地址，形如：
-
-   ```text
-   https://open.feishu.cn/open-apis/bot/v2/hook/...
-   ```
-
-3. 回到任务提醒页面，在右侧「提醒设置」中粘贴 Webhook。
-4. 设置「提前提醒」分钟数（默认 30 分钟）和「每日时间」（默认 09:00）。
-5. 点击「保存设置」，再点击「测试推送」。
-6. 飞书群里收到测试消息，说明配置成功。
-
-注意事项：
-
-- Webhook 留空会暂停所有飞书推送，适合先体验任务管理功能。
-- Webhook 属于敏感凭据，不要发到公开群、截图或代码仓库里。
-- 默认只允许飞书 / Lark 官方 HTTPS 域名，自建代理需要通过环境变量额外配置。
-
-### 第 8 步：让服务保持运行
-
-提醒功能依赖后台程序持续运行：
-
-- **最简单的方式**：保持终端窗口打开，并关闭电脑自动休眠。
-- 关闭浏览器页面没有关系，只要终端里的服务还在运行，提醒就会继续。
-- 电脑关机、休眠或终端被关闭后，提醒会暂停；重新启动服务后，未发送的提醒可能会补发。
-
-**macOS / Linux 后台运行（可选）**
-
-```bash
-nohup python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > reminder.log 2>&1 &
-```
-
-停止后台服务：
-
-```bash
-pkill -f "uvicorn app.main:app"
-```
-
-**Windows**
-
-可以把终端窗口最小化。若希望开机自动运行、长期常驻，建议改用下面的 Docker 方式，或使用系统自带的任务计划程序。
-
-## 方式二：Docker 部署
-
-适合已经安装 Docker，或者希望服务在后台常驻的用户。Docker 会把运行环境打包好，避免本地 Python 版本和依赖问题。
-
-### 第 1 步：安装 Docker
-
-**Windows / macOS**
-
-1. 打开 <https://www.docker.com/products/docker-desktop/>，下载并安装 Docker Desktop。
-2. Windows 安装过程中如果提示启用 WSL2，按提示完成。
-3. 安装完成后启动 Docker Desktop，等待界面显示 Docker 正在运行。
-4. 打开终端，确认命令可用：
-
-   ```bash
-   docker --version
-   docker compose version
-   ```
-
-**Linux**
-
-安装 Docker Engine 和 Compose 插件，可参考官方文档：<https://docs.docker.com/engine/install/>。
-
-安装后同样执行上面的两条命令确认版本。
-
-> 如果提示 `docker: command not found`，通常是 Docker 没有安装成功，或者 Docker Desktop 还没有启动。
-
-### 第 2 步：启动服务
-
-进入项目文件夹，执行：
-
-```bash
+cp .env.example .env          # 可选：填写 TODO_API_TOKEN 等
 docker compose up -d --build
 ```
 
-这条命令会完成三件事：
+访问 <http://127.0.0.1:8000>。数据保存在命名卷 `todo_data`，`docker compose down` 不会删除。
 
-1. 根据 `Dockerfile` 构建镜像。
-2. 创建并启动名为 `todo-reminder` 的容器。
-3. 把容器内的数据目录挂载到 Docker 卷 `todo_data`，重建容器不会丢失任务。
+#### 本地运行
 
-第一次执行需要下载基础镜像和安装依赖，请耐心等待。
-
-查看运行状态：
+需要 Python 3.11 或 3.12：
 
 ```bash
-docker compose ps
-```
-
-看到容器状态为 `running`，并且端口显示 `127.0.0.1:8000->8000/tcp`，说明启动成功。
-
-查看日志：
-
-```bash
-docker compose logs -f app
-```
-
-看到 `Uvicorn running on http://0.0.0.0:8000` 即可。按 `Ctrl + C` 退出日志查看，不会停止容器。
-
-### 第 3 步：打开网页
-
-浏览器访问：
-
-```text
-http://127.0.0.1:8000
-```
-
-后续使用步骤与方式一相同：新建任务、配置 Webhook、测试推送。
-
-### 常用 Docker 命令
-
-| 目的 | 命令 |
-| --- | --- |
-| 查看容器状态 | `docker compose ps` |
-| 查看实时日志 | `docker compose logs -f app` |
-| 停止服务（保留数据） | `docker compose stop` |
-| 再次启动 | `docker compose start` |
-| 重启服务 | `docker compose restart` |
-| 停止并删除容器（保留数据卷） | `docker compose down` |
-| 更新代码后重新构建 | `git pull` 后执行 `docker compose up -d --build` |
-| 删除容器和数据卷（会丢失任务数据） | `docker compose down -v` |
-
-> `docker compose down` 只会删除容器，任务数据仍在 `todo_data` 卷里；`docker compose down -v` 会连数据一起删除，请谨慎使用。
-
-### 不用 Compose 的启动方式（可选）
-
-如果只想使用 `docker` 命令：
-
-```bash
-docker build -t todo-reminder .
-docker run -d --name todo-reminder \
-  -p 127.0.0.1:8000:8000 \
-  -v todo_data:/app/app/data \
-  todo-reminder
-```
-
-查看日志：
-
-```bash
-docker logs -f todo-reminder
-```
-
-停止并删除容器：
-
-```bash
-docker stop todo-reminder
-docker rm todo-reminder
-```
-
-## 方式三：局域网访问
-
-默认情况下，服务只允许本机访问（`127.0.0.1`），这样最安全。如果希望手机或同一 Wi-Fi 下的其他电脑也能访问，可以按下面的方法调整。
-
-### 本机运行时
-
-启动命令把 `--host 127.0.0.1` 改成 `--host 0.0.0.0`：
-
-```bash
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
-```
-
-### Docker 运行时
-
-编辑 `docker-compose.yml`，把端口映射：
-
-```yaml
-ports:
-  - "127.0.0.1:8000:8000"
-```
-
-改成：
-
-```yaml
-ports:
-  - "8000:8000"
-```
-
-然后重新启动：
-
-```bash
-docker compose up -d
-```
-
-### 查找电脑的局域网 IP
-
-- **Windows**：执行 `ipconfig`，找到「IPv4 地址」，通常是 `192.168.x.x`。
-- **macOS**：执行 `ipconfig getifaddr en0`；如果为空，把 `en0` 换成 `en1`。
-- **Linux**：执行 `hostname -I`。
-
-然后在同一局域网的设备上访问：
-
-```text
-http://电脑的局域网IP:8000
-```
-
-例如：
-
-```text
-http://192.168.1.10:8000
-```
-
-### 局域网访问不了怎么办
-
-1. 确认两台设备连接的是同一个 Wi-Fi / 局域网。
-2. 确认启动命令使用了 `--host 0.0.0.0`，或 Docker 端口映射没有绑定 `127.0.0.1`。
-3. 检查电脑防火墙是否允许 8000 端口：
-   - Windows 首次启动时如果弹出防火墙提示，选择允许「专用网络」。
-   - macOS 在「系统设置 → 网络 → 防火墙」中允许 Python 接收连接。
-   - Linux 如果启用了 ufw，可执行 `sudo ufw allow 8000/tcp`。
-4. 确认访问的 IP 和端口正确，不要使用 `127.0.0.1` 或 `localhost` 访问另一台设备。
-
-> **安全提醒**：本项目没有内置登录功能。只建议在可信的家庭或公司内网开启局域网访问，不要直接把 8000 端口暴露到公网。
-
-## 部署完成检查清单
-
-部署完成后，建议逐项确认：
-
-- [ ] 浏览器能打开 `http://127.0.0.1:8000`。
-- [ ] 能新建任务，刷新页面后任务仍然存在。
-- [ ] 已配置飞书 Webhook，并点击「测试推送」成功收到消息。
-- [ ] 关掉浏览器再打开，任务仍然存在。
-- [ ] 停止并重新启动服务后，任务仍然存在。
-- [ ] 知道如何停止服务（`Ctrl + C` 或 `docker compose stop`）。
-- [ ] 知道电脑关机或休眠期间不会发送提醒。
-
-全部确认后，就可以正常使用了。
-
-## 日常使用
-
-| 操作 | 位置 | 说明 |
-| --- | --- | --- |
-| 新建任务 | 首页「新建任务」 | 填写标题和开始时间，按需添加截止时间 |
-| 编辑任务 | 任务列表的操作按钮 | 修改时间会重置对应提醒状态 |
-| 删除任务 | 任务列表的操作按钮 | 删除后不可恢复 |
-| 查看时间线 | 顶部「时间线」 | 按开始时间从早到晚排列 |
-| 配置提醒 | 首页右侧「提醒设置」 | Webhook、提前分钟数、每日时间 |
-| 测试推送 | 「提醒设置」中的「测试推送」 | 立即发送一条测试消息 |
-
-提醒发送状态会显示在任务列表中；页面顶部还会显示通知是否已配置。
-
-## 提醒规则
-
-| 提醒类型 | 触发时机 | 触发次数 |
-| --- | --- | --- |
-| 开始提醒 | 到达任务开始时间之后 | 每个任务 1 次 |
-| 截止提醒 | 截止时间前 N 分钟（默认 30 分钟） | 每个任务 1 次 |
-| 每日提醒 | 任务有效期内，每天到达设定时间之后 | 每天 1 次 |
-
-几个细节：
-
-- 所有时间均按北京时间（`Asia/Shanghai`）计算和展示。
-- 时间精度为分钟；例如截止时间为 17:00，后台在 17:00:30 检查仍会正常提醒。
-- 每日提醒从任务开始后生效，超过截止时间后不再发送。
-- 修改开始或截止时间会重置对应的已发送状态，让新的时间点可以再次提醒；任一时间变化也会重置每日提醒。
-- 推送失败会自动释放本次认领，并在后续轮询中重试。
-- 每日提醒每成功发送一次当天不再重复；改期后旧日程不会产生重复推送。
-
-## 配置说明
-
-### 页面内设置
-
-| 配置项 | 说明 | 默认值 |
-| --- | --- | --- |
-| 飞书 Webhook | 飞书自定义机器人地址；留空则暂停推送 | 空 |
-| 提前提醒 | 截止前多少分钟发送提醒，范围 1–10080 | `30` |
-| 每日时间 | 每日提醒的发送时间，24 小时制 `HH:MM` | `09:00` |
-
-### 环境变量
-
-一键复制的模板：[`.env.example`](.env.example)（复制成 `.env`；`.env` 已在 `.gitignore` 里）。Docker Compose 会自动读取同目录 `.env` 做变量替换，直接跑 Python 则需要 `export` —— 本项目不依赖 `python-dotenv`，不会自动加载文件。
-
-| 变量 | 说明 | 默认值 |
-| --- | --- | --- |
-| `TODO_API_TOKEN` | 接口访问令牌。留空＝本地模式（只校验同源 CSRF），有值＝令牌模式（`/api/*` 必须带 `Authorization: Bearer` 或 `X-API-Token`） | 空（本地模式） |
-| `TODO_DB_PATH` | 自定义 SQLite 文件路径（相对路径按项目根目录解析） | `app/data/reminder.db` |
-| `TODO_SQLITE_TIMEOUT_SECONDS` | SQLite 连接超时（秒） | `30` |
-| `TODO_SQLITE_BUSY_TIMEOUT_MS` | SQLite 忙等待时间（毫秒） | `30000` |
-| `TODO_WEBHOOK_TIMEOUT_SECONDS` | 飞书 Webhook 请求超时（秒） | `5` |
-| `TODO_NOTIFICATION_CLAIM_TTL_SECONDS` | 提醒认领有效期（秒），不会短于 Webhook 超时 + 5 秒 | `90` |
-| `TODO_STALE_REMINDER_WINDOW_SECONDS` | 错过时间窗超过此时长的提醒不再补推（秒，最小 `1`），避免停机后集中轰炸 | `3600` |
-| `TODO_FEISHU_WEBHOOK_SECRET` | 飞书自定义机器人「签名校验」密钥；配置后每条推送自动带 `timestamp` + `sign` | 空（不签名） |
-| `TODO_ALLOWED_WEBHOOK_HOSTS` | 额外允许的 HTTPS Webhook 域名，逗号分隔 | 空 |
-| `TODO_ALLOW_PRIVATE_WEBHOOK_HOSTS` | 设为 `1`/`true` 允许 Webhook 指向内网、环回或保留 IP（默认直接拒绝并报错） | 关闭 |
-| `TODO_ALLOW_INSECURE_WEBHOOK_HTTP` | 设为 `1`/`true` 允许 HTTP Webhook，仅限可信网络 | 关闭 |
-| `TODO_WEBHOOK_RETRY_BASE_SECONDS` | 单条推送失败后首次重试的等待秒数，是后续退避的基数；`0` 表示失败后不等待直接重试 | `5` |
-| `TODO_WEBHOOK_RETRY_FACTOR` | 重试等待的指数退避倍数，最小 `1`；`1` 表示固定间隔重试 | `2` |
-| `TODO_WEBHOOK_RETRY_MAX_DELAY_SECONDS` | 单次重试等待的上限（秒），退避再涨也不会超过它 | `60` |
-| `TODO_WEBHOOK_RETRY_MAX_ATTEMPTS` | 单条推送最多尝试次数（含首次），还会按认领有效期自动收紧 | `5` |
-| `TODO_WEBHOOK_RETRY_BUDGET_SECONDS` | 单条推送用于重试等待的总预算（秒），累计将超预算时停止重试；还会按认领有效期自动收紧 | `60` |
-| `TODO_WEBHOOK_FAILURE_THRESHOLD` | 连续多少条推送彻底失败后触发熔断 | `3` |
-| `TODO_WEBHOOK_QUIET_WINDOW_SECONDS` | 熔断后的静默时长（秒），期间推送降级为本地日志、不再打飞书；`0` 表示不静默 | `900` |
-
-> 重试与熔断变量都会被认领有效期（`TODO_NOTIFICATION_CLAIM_TTL_SECONDS`，默认 90 秒）进一步收紧：默认配置下单条推送的重试等待序列是 `5s → 10s → 20s → 40s`，最多 5 次尝试，总等待不超过 60 秒，因此绝不会超时到下一轮轮询而重复推送。取值非法（非数字、`NaN`、低于下限）时自动回退到默认值。
-
-**Windows PowerShell 临时设置示例**
-
-```powershell
-$env:TODO_DB_PATH = "D:\todo-data\reminder.db"
+python3.11 -m venv .venv
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-**macOS / Linux 临时设置示例**
+#### 第一次配置
 
-```bash
-TODO_DB_PATH=/path/to/reminder.db python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
+1. 在飞书群中添加「自定义机器人」，复制 `https://open.feishu.cn/open-apis/bot/v2/hook/...` 地址。
+2. 打开页面右侧「提醒设置」，粘贴 Webhook，设置提前分钟数与每日时间，保存后点「测试推送」。
+3. 若部署在局域网或公网，先生成令牌并写入环境变量，再重启服务：
 
-**Docker 设置示例**
+   ```bash
+   python -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
 
-编辑 `docker-compose.yml` 的 `environment` 部分，例如：
+   ```bash
+   export TODO_API_TOKEN="<生成的令牌>"   # PowerShell: $env:TODO_API_TOKEN = "..."
+   ```
+
+### 配置项
+
+应用本身不加载 `.env`（没有 `python-dotenv`）。`docker compose` 会用同目录 `.env` 做 `${VAR}` 替换，但只把 `docker-compose.yml` 里列出的变量传入容器；直接跑 Python 时需要用 `export` 显式导入。数值变量在非法输入（非数字、`NaN`、低于下限）时回退默认值。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `TODO_API_TOKEN` | 空 | 空 = 本地模式（同源 CSRF 双提交）；有值 = 令牌模式，`/api/*` 必须携带 Bearer 或 `X-API-Token`。 |
+| `TODO_FEISHU_WEBHOOK_SECRET` | 空 | 飞书机器人「签名校验」密钥；配置后每条推送附带 `timestamp` + `sign`，只从环境变量读取。 |
+| `TODO_ALLOWED_WEBHOOK_HOSTS` | 空 | 追加允许的 Webhook 域名，逗号分隔，支持 `*.example.com` 通配。 |
+| `TODO_ALLOW_PRIVATE_WEBHOOK_HOSTS` | 关闭 | 设为 `1`/`true`/`yes`/`on` 才允许 Webhook 指向内网、环回或保留 IP 字面量。 |
+| `TODO_ALLOW_INSECURE_WEBHOOK_HTTP` | 关闭 | 同上取值，允许 `http://` Webhook，仅限可信网络。 |
+| `TODO_DB_PATH` | `app/data/reminder.db` | SQLite 文件路径；相对路径按项目根目录解析。 |
+| `TODO_SQLITE_TIMEOUT_SECONDS` | `30` | SQLite 连接超时（秒），最小 `0.1`。 |
+| `TODO_SQLITE_BUSY_TIMEOUT_MS` | `30000` | SQLite `busy_timeout`（毫秒），最小 `0`。 |
+| `TZ` | `Asia/Shanghai` | 影响容器/进程的本地时区显示；提醒计算始终使用北京时间。 |
+| `TODO_WEBHOOK_TIMEOUT_SECONDS` | `5` | 单次 Webhook 请求超时（秒），最小 `0.1`。 |
+| `TODO_NOTIFICATION_CLAIM_TTL_SECONDS` | `90` | 提醒认领有效期（秒），实际值不低于 `ceil(Webhook 超时) + 5`。 |
+| `TODO_STALE_REMINDER_WINDOW_SECONDS` | `3600` | 开始/截止提醒错过超过此时长后不再补发（秒），最小 `1`。 |
+| `TODO_WEBHOOK_RETRY_BASE_SECONDS` | `5` | 退避基数（秒）；`0` 表示失败后不等待直接重试。 |
+| `TODO_WEBHOOK_RETRY_FACTOR` | `2` | 退避倍数，最小 `1`；`1` 表示固定间隔。 |
+| `TODO_WEBHOOK_RETRY_MAX_DELAY_SECONDS` | `60` | 单次重试等待上限（秒），最小 `0`。 |
+| `TODO_WEBHOOK_RETRY_MAX_ATTEMPTS` | `5` | 单条推送最多尝试次数（含首次），最小 `1`。 |
+| `TODO_WEBHOOK_RETRY_BUDGET_SECONDS` | `60` | 单条推送的等待总预算（秒），超出即停止重试。 |
+| `TODO_WEBHOOK_FAILURE_THRESHOLD` | `3` | 连续多少条推送彻底失败后触发熔断，最小 `1`。 |
+| `TODO_WEBHOOK_QUIET_WINDOW_SECONDS` | `900` | 熔断后的静默时长（秒）；`0` 表示不静默。 |
+
+`docker-compose.yml` 只显式传递 `TZ`、`TODO_API_TOKEN`、`TODO_FEISHU_WEBHOOK_SECRET`、`TODO_ALLOWED_WEBHOOK_HOSTS` 四个变量。要覆盖重试、存储或其余白名单开关，需要把它们补进 compose 的 `environment`：
 
 ```yaml
 environment:
   - TZ=Asia/Shanghai
+  - TODO_API_TOKEN=${TODO_API_TOKEN:-}
   - TODO_WEBHOOK_TIMEOUT_SECONDS=10
+  - TODO_WEBHOOK_RETRY_MAX_ATTEMPTS=3
 ```
 
-修改后执行 `docker compose up -d` 生效。
+### 使用指南
 
-### Webhook 安全限制
+**任务管理页 `/`**：新建、编辑、删除任务；开始时间必填，截止时间可选；两者都可选「具体时间」或「全天」；「每日提醒」开关控制是否按设定时间长期推送。顶部概览显示任务总数、待开始、待截止与飞书通知状态。
 
-- 默认只接受 HTTPS 地址。
-- 默认只允许 `open.feishu.cn` 与 `open.larksuite.com` 域名。
-- 飞书 / Lark 官方域名必须使用 `/open-apis/bot/v2/hook/...` 路径。
-- 使用自建兼容代理时，需要通过 `TODO_ALLOWED_WEBHOOK_HOSTS` 显式加入域名。
-- 不建议开启 `TODO_ALLOW_INSECURE_WEBHOOK_HTTP`，除非网络环境完全可信。
+**时间线页 `/tasks`**：按开始时间从早到晚排列，圆点表示开始、短横表示截止，可手动刷新。
 
-## 数据备份与升级
+**Webhook 掩码**：`GET /api/settings` 只返回 `https://open.feishu.cn/.../****abcd` 形式的掩码与 `webhook_configured` 布尔值，明文不出服务端。前端输入框留空表示沿用已保存地址；把掩码原样回传时，服务端会解引用库里的真实地址，不会把掩码写回数据库。
 
-### 数据保存在哪里
+**令牌模式**：页面加载时若接口返回 401/403，会弹出令牌输入框；令牌只写入 `sessionStorage`，关闭标签页即失效，不写 Cookie 或 `localStorage`。轮换令牌 = 改 `TODO_API_TOKEN` 并重启。
 
-- 本机运行：`app/data/reminder.db`，同目录下可能还有 `reminder.db-wal`、`reminder.db-shm`。
-- Docker 运行：命名卷 `todo_data`，挂载到容器内 `/app/app/data`。
+**时区与精度**：所有时间按 `Asia/Shanghai` 解释与展示。不带时区的 `2026-12-14T09:00` 视为北京时间 09:00；全天开始归一为 `00:00`、全天截止归一为 `23:59`；比较精度为分钟，轮询在 `17:00:30` 到达仍会处理 17:00 的提醒。
 
-### 本机备份与恢复
+**改期与补发**：只改标题不会重置提醒状态；改开始或截止时间只重置受影响的那一类，并同时重置每日提醒。服务停机期间错过的开始/截止提醒，在 1 小时窗口内仍会补发，更早的会被跳过。
 
-1. 在运行服务的终端按 `Ctrl + C` 停止服务。
-2. 复制整个 `app/data` 文件夹到安全位置。
-3. 需要恢复时，停止服务，把备份的 `app/data` 文件夹复制回项目目录。
-4. 重新启动服务。
+### API
 
-> 建议在停止服务后备份，避免复制到正在写入的数据库文件。
+页面与静态资源匿名可读；所有 `/api/*` 都经过鉴权中间件，鉴权方式由 `TODO_API_TOKEN` 决定。
 
-### Docker 备份与恢复
+| 方法 | 路径 | 鉴权 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/` | 无 | 任务管理页面，同时下发 `todo_csrf` cookie |
+| `GET` | `/tasks` | 无 | 时间线页面 |
+| `GET` | `/api/tasks` | 令牌 / CSRF | 返回全部任务，按开始时间、截止时间、id 排序 |
+| `POST` | `/api/tasks` | 令牌 / CSRF | 新建任务，成功返回 `201` 与任务对象 |
+| `PUT` | `/api/tasks/{id}` | 令牌 / CSRF | 部分字段更新，未提供字段保持不变；不存在返回 `404` |
+| `DELETE` | `/api/tasks/{id}` | 令牌 / CSRF | 删除任务，成功返回 `204` |
+| `GET` | `/api/settings` | 令牌 / CSRF | 读取提醒设置，Webhook 为掩码 |
+| `POST` | `/api/settings` | 令牌 / CSRF | 保存 Webhook、提前分钟数、每日时间；三个字段均必填 |
+| `POST` | `/api/settings/test` | 令牌 / CSRF | 发送一条测试消息，失败返回 `400` 与原因 |
+| `GET` | `/static/*` | 无 | 静态资源，响应带 `Cache-Control: no-store` |
 
-备份：
+请求体字段见 `app/models.py`：任务包含 `title`（1–200 字）、`description`（≤2000 字）、`start_at`、`start_all_day`、`end_at`、`end_all_day`、`daily_reminder`；设置包含 `webhook_url`、`deadline_notice_minutes`（`1`–`10080`）、`daily_reminder_time`（`HH:MM`）。
+
+接口文档不对外提供：`docs_url`、`redoc_url`、`openapi_url` 均为 `None`，`/docs`、`/redoc`、`/openapi.json` 返回 404。需要机器可读契约时在本地导出：
 
 ```bash
-docker compose stop
-docker cp todo-reminder:/app/app/data ./todo-data-backup
-docker compose start
+python -c "import json; from app.main import app; print(json.dumps(app.openapi(), ensure_ascii=False, indent=2))" > openapi.local.json
 ```
 
-恢复：
+### 安全设计
 
-```bash
-docker compose stop
-docker cp ./todo-data-backup/. todo-reminder:/app/app/data
-docker compose start
+- **Webhook SSRF 收口**：只允许 HTTPS（显式开关可放行 HTTP）；主机名必须在 `open.feishu.cn`、`open.larksuite.com` 或 `TODO_ALLOWED_WEBHOOK_HOSTS` 中；官方域名强制 `/open-apis/bot/v2/hook/` 前缀；拒绝 URL 内嵌用户名/密码与 fragment；IP 字面量若不属于公网路由段（含环回、私网、链路本地、云元数据地址）直接拒绝，除非设置 `TODO_ALLOW_PRIVATE_WEBHOOK_HOSTS`。
+- **出网行为**：Webhook 客户端禁用自动重定向，响应体最多读取 64 KiB，传输层异常只写服务端日志，对外返回固定文案，避免泄漏代理、DNS 等内部拓扑。
+- **发送成功判定**：除了要求 HTTP 状态码小于 400，还要求响应是 JSON 对象且 `code`（或 `StatusCode`）为 `0`；HTTP 200 但业务失败不会被标记为已发送。
+- **凭据比较**：API Token 与 CSRF token 都用 `hmac.compare_digest` 做常量时间比较；缺失返回 401（令牌模式附 `WWW-Authenticate: Bearer`），不匹配返回 403。
+- **本地模式的边界**：CSRF 双提交只证明请求来自能读取本站 cookie 的客户端，不识别用户；任何能连到端口的客户端都可以先取 cookie 再读写任务与设置。需要真正的访问控制时请设置 `TODO_API_TOKEN`。
+- **跨站拦截**：`Origin` 存在时，其 hostname 必须等于 `Host` 或属于 `127.0.0.1` / `localhost` / `::1`；`Origin: null` 一律拒绝。
+- **响应头**：全站统一 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store`，以及不含 `unsafe-inline` / `unsafe-eval` / 第三方源的 CSP。
+- **敏感数据**：`GET/POST /api/settings` 只返回掩码 Webhook，`TODO_FEISHU_WEBHOOK_SECRET` 不落库、不出现在响应里；日志不打印完整 Webhook URL。
+- **明确没有的能力**：没有多用户、角色、会话登录，也没有内置限流；Webhook 以明文存于 SQLite；重试熔断计数器在进程内存中，多 worker 部署时各进程独立计数。需要限流或多租户请在反向代理层实现。
+
+### 项目结构
+
+<details>
+<summary>展开目录树</summary>
+
+```text
+todo-reminder/
+├── app/
+│   ├── main.py              # FastAPI 应用、路由、安全头与 CSP
+│   ├── api_auth.py          # 令牌模式 / 同源 CSRF 双提交中间件
+│   ├── database.py          # SQLite 连接、建表迁移、提醒认领
+│   ├── models.py            # Pydantic 请求/响应模型与校验
+│   ├── reminder.py          # 提醒线程、飞书签名、重试与熔断
+│   ├── webhook_security.py  # Webhook URL 白名单与 SSRF 防护
+│   ├── timezone.py          # Asia/Shanghai 时间工具
+│   └── data/                # 运行时 SQLite 目录
+├── static/
+│   ├── index.html           # 任务管理页
+│   ├── tasks.html           # 时间线页
+│   ├── app.js               # 任务管理页逻辑
+│   ├── tasks.js             # 时间线页逻辑
+│   ├── api_client.js        # CSRF / Token 统一请求封装
+│   ├── mast.js              # 页头日期
+│   └── styles.css           # 全站样式
+├── tests/                   # API、鉴权、数据库、提醒、Webhook 安全测试
+├── Dockerfile
+├── docker-compose.yml
+├── .env.example
+├── requirements.txt
+├── requirements-dev.txt
+└── pyproject.toml           # ruff 规则集
 ```
 
-> 如果执行过 `docker compose down` 删除了容器，先执行 `docker compose up -d` 重新创建容器，再进行恢复。
+</details>
 
-### 升级到新版本
+### 常见问题
 
-**本机运行**
+**在 `.env` 里改了 `TODO_WEBHOOK_RETRY_*`，Docker 里没生效？**
+
+`docker-compose.yml` 只把 4 个变量传给容器，其余变量不会自动透传。把需要的变量补进 `environment` 后执行 `docker compose up -d`。直接跑 Python 时应用也不会读取 `.env`，需要用 `export` 或 `set -a; . ./.env; set +a`。
+
+**飞书返回 200，但群里没有消息？**
+
+HTTP 200 只代表请求到达，程序还会检查响应体的业务码。查看服务端日志中的 `business failure` 或 `Failed to send`；常见原因是机器人被移出群、Webhook 被重置、开启签名校验但未配置 `TODO_FEISHU_WEBHOOK_SECRET`，或本机时钟偏移过大。
+
+**页面提示需要访问令牌 / 接口返回 401、403？**
+
+部署设置了 `TODO_API_TOKEN`。在弹窗中粘贴令牌即可，令牌只对当前标签页有效；换标签页需重新粘贴。403 也可能是跨站 `Origin` 或 CSRF cookie 缺失，先正常加载一次页面再重试。
+
+**停机一晚后为什么没有补发全部提醒？**
+
+开始/截止提醒超过 `TODO_STALE_REMINDER_WINDOW_SECONDS`（默认 1 小时）会被直接标记为已处理，避免一次推送大量过期消息；每日提醒也不会超过任务截止时间。需要更长补发窗口可调大该变量，但要自行承担集中推送的后果。
+
+**修改了端口或想局域网访问？**
+
+本地运行时改 `--port`；Docker 改 `docker-compose.yml` 的端口映射。改成非回环监听前必须设置 `TODO_API_TOKEN`，并建议放在带 TLS 与访问控制的反向代理之后，否则等同于公开设置页里的 Webhook。
+
+### 贡献与许可
+
+- 提交前运行与 CI 相同的命令：`python -m pytest -q`、`ruff check .`、`ruff format --check .`（依赖见 `requirements-dev.txt`）。
+- 新增依赖必须在 `requirements.txt` 中锁定精确版本；`fastapi`、`starlette`、`pydantic` 需成对升级。
+- 修改环境变量时同步更新本 README 的配置表与 `.env.example`；接口行为变化同步 `CHANGELOG.md`。
+- 安全问题不要开公开 Issue，请走 `SECURITY.md` 的私下渠道。参与讨论即视为同意 `CODE_OF_CONDUCT.md`。
+- 项目使用 [MIT License](LICENSE)，Copyright (c) 2026 Qianxia666。
+
+<a id="english"></a>
+
+## English
+
+### Overview
+
+A self-hosted reminder service for individuals and small teams. You write tasks in a small web UI; a background thread scans SQLite every 30 seconds and pushes due reminders as plain text through a Feishu (Lark) custom-bot webhook. There are no user accounts and no server to provision: tasks and settings live in one SQLite file, and the server listens on `127.0.0.1:8000` by default.
+
+### Features
+
+- **Three reminder types** — at task start, N minutes before the deadline (`1`–`10080`, default `30`), and once per day at a fixed time (default `09:00`) while the task is active.
+- **Polling with claim-based de-duplication** — the worker runs every 30 seconds and atomically claims a reminder slot in `reminder_claims` keyed by `(task_id, type, key)`, with a UUID owner token and a 90-second default TTL.
+- **Bounded retries and a circuit breaker** — failed deliveries back off exponentially (`5s → 10s → 20s …`, capped at 60 seconds, at most 5 attempts, 60-second total sleep budget), further clamped by the claim TTL. After 3 consecutive exhausted deliveries, pushes are muted for 900 seconds and downgraded to local logs.
+- **Feishu request signing** — with `TODO_FEISHU_WEBHOOK_SECRET` set, every push carries a `timestamp` and an HMAC-SHA256 `sign` generated at send time, never at scheduling time.
+- **Webhook egress allow-list** — HTTPS only by default, hosts limited to `open.feishu.cn` / `open.larksuite.com`, and those hosts must use the `/open-apis/bot/v2/hook/` path. Private, loopback, link-local and reserved IP literals are rejected, URLs with embedded credentials or fragments are refused, redirects are disabled, and response bodies are capped at 64 KiB.
+- **Two auth modes** — with `TODO_API_TOKEN` empty, the API relies on same-origin double-submit CSRF (`todo_csrf` cookie plus `X-CSRF-Token`); with a token set, every `/api/*` request needs `Authorization: Bearer` or `X-API-Token`, compared via `hmac.compare_digest`.
+- **One time zone** — storage, scheduling, comparisons and display all use `Asia/Shanghai`. Naive input is interpreted as Beijing time, all-day tasks are normalized to `00:00` / `23:59`, and the host time zone is irrelevant.
+- **Build-free frontend** — plain HTML, CSS and ES modules under `static/`, no bundler. `/` is the task workspace and `/tasks` is a timeline sorted by start time.
+- **Docker and automatic migrations** — a `python:3.11-slim` image running as uid 10001, with the data volume mounted at `/app/app/data`; SQLite applies column and index migrations at boot (`SCHEMA_VERSION = 2`) without dropping data.
+
+### How it works
+
+```mermaid
+flowchart LR
+    A["Create / update a task<br/>POST or PUT /api/tasks"] --> B["SQLite: tasks"]
+    B --> C["Worker tick every 30s<br/>expire_stale_notifications()"]
+    C --> D["list_tasks_for_reminders()"]
+    D --> E{"Due and not sent?"}
+    E -->|"no"| C
+    E -->|"yes"| F["claim_notification_with_token()<br/>row in reminder_claims, TTL 90s"]
+    F --> G["Build text message<br/>optional HMAC-SHA256 signature"]
+    G --> H["POST to allow-listed webhook<br/>no redirects, 64 KiB cap"]
+    H --> I{"HTTP below 400<br/>and business code 0?"}
+    I -->|"yes"| J["complete_notification()<br/>set notified flag"]
+    I -->|"no"| K{"Retry budget left?"}
+    K -->|"yes"| H
+    K -->|"no"| L["release_notification_claim()<br/>mute after failure threshold"]
+    J --> C
+    L --> C
+```
+
+Each tick retires stale reminders before selecting candidates:
+
+| Type | Trigger | Frequency |
+| --- | --- | --- |
+| Start | `now >= start_at` and `start_notified = 0` | once per task |
+| Deadline | `end_at` exists, `now >= end_at - lead minutes`, and `end_notified = 0` | once per task |
+| Daily | `daily_reminder` enabled, past `start_at`, not past `end_at`, daily time reached, and `last_daily_notified` is not today | once per day |
+
+Implementation notes:
+
+- Start and deadline reminders older than `TODO_STALE_REMINDER_WINDOW_SECONDS` (default one hour) are marked handled instead of delivered, so a restart does not flush a backlog. Daily reminders are already bounded by the task deadline.
+- Changing the start or deadline resets only the affected flag and clears matching claims; any schedule change or toggling the daily switch also resets `last_daily_notified`. The daily claim key embeds the schedule snapshot, so an old schedule cannot fire after a reschedule.
+- A failed delivery releases its claim for the next tick. If the process dies after Feishu accepted a message but before the flag is written, that reminder can be sent once more — the semantics are at-least-once.
+
+### Quick start
+
+#### Docker (recommended)
 
 ```bash
-# 先停止服务：Ctrl + C
-git pull
+git clone https://github.com/Qianxia666/todo-reminder.git
+cd todo-reminder
+cp .env.example .env          # optional: set TODO_API_TOKEN and friends
+docker compose up -d --build
+```
+
+Open <http://127.0.0.1:8000>. Data lives in the `todo_data` volume and survives `docker compose down`.
+
+#### Local
+
+Python 3.11 or 3.12 is required:
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-**Docker 运行**
+#### First-run configuration
+
+1. Add a custom bot to your Feishu group and copy its `https://open.feishu.cn/open-apis/bot/v2/hook/...` URL.
+2. In the "提醒设置" panel, paste the webhook, set the lead time and daily time, save, then use the test button.
+3. Before exposing the service beyond loopback, generate a token and restart with it:
+
+   ```bash
+   python -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+   ```bash
+   export TODO_API_TOKEN="<generated token>"   # PowerShell: $env:TODO_API_TOKEN = "..."
+   ```
+
+### Configuration
+
+The application does not read `.env` itself (there is no `python-dotenv`). `docker compose` performs `${VAR}` substitution from the adjacent `.env` file and injects only the variables listed in `environment`. Invalid numeric values (non-numeric, `NaN`, below the minimum) fall back to the default.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `TODO_API_TOKEN` | empty | Empty = local mode with same-origin CSRF; set = token mode, every `/api/*` call needs Bearer or `X-API-Token`. |
+| `TODO_FEISHU_WEBHOOK_SECRET` | empty | Signing secret for the Feishu bot; when set, pushes include `timestamp` and `sign`. Environment only, never stored. |
+| `TODO_ALLOWED_WEBHOOK_HOSTS` | empty | Extra allowed webhook hosts, comma-separated; `*.example.com` wildcards work. |
+| `TODO_ALLOW_PRIVATE_WEBHOOK_HOSTS` | off | Set to `1`/`true`/`yes`/`on` to allow private, loopback or reserved IP literals. |
+| `TODO_ALLOW_INSECURE_WEBHOOK_HTTP` | off | Same values; permits `http://` webhooks on trusted networks only. |
+| `TODO_DB_PATH` | `app/data/reminder.db` | SQLite file path; relative paths resolve against the project root. |
+| `TODO_SQLITE_TIMEOUT_SECONDS` | `30` | SQLite connect timeout in seconds, minimum `0.1`. |
+| `TODO_SQLITE_BUSY_TIMEOUT_MS` | `30000` | SQLite `busy_timeout` in milliseconds, minimum `0`. |
+| `TZ` | `Asia/Shanghai` | Local time zone for the container/process; reminders always use Beijing time. |
+| `TODO_WEBHOOK_TIMEOUT_SECONDS` | `5` | Per-request webhook timeout in seconds, minimum `0.1`. |
+| `TODO_NOTIFICATION_CLAIM_TTL_SECONDS` | `90` | Claim TTL in seconds; never shorter than `ceil(webhook timeout) + 5`. |
+| `TODO_STALE_REMINDER_WINDOW_SECONDS` | `3600` | Start/deadline reminders older than this are not delivered (seconds, minimum `1`). |
+| `TODO_WEBHOOK_RETRY_BASE_SECONDS` | `5` | Backoff base in seconds; `0` retries immediately. |
+| `TODO_WEBHOOK_RETRY_FACTOR` | `2` | Backoff multiplier, minimum `1` (fixed delay when `1`). |
+| `TODO_WEBHOOK_RETRY_MAX_DELAY_SECONDS` | `60` | Upper bound for a single wait, minimum `0`. |
+| `TODO_WEBHOOK_RETRY_MAX_ATTEMPTS` | `5` | Attempts per delivery including the first, minimum `1`. |
+| `TODO_WEBHOOK_RETRY_BUDGET_SECONDS` | `60` | Total sleep budget per delivery; retries stop when exceeded. |
+| `TODO_WEBHOOK_FAILURE_THRESHOLD` | `3` | Consecutive exhausted deliveries that trip the breaker, minimum `1`. |
+| `TODO_WEBHOOK_QUIET_WINDOW_SECONDS` | `900` | Breaker quiet window in seconds; `0` disables muting. |
+
+`docker-compose.yml` forwards only `TZ`, `TODO_API_TOKEN`, `TODO_FEISHU_WEBHOOK_SECRET` and `TODO_ALLOWED_WEBHOOK_HOSTS`. Add any other variable to `environment` yourself:
+
+```yaml
+environment:
+  - TZ=Asia/Shanghai
+  - TODO_API_TOKEN=${TODO_API_TOKEN:-}
+  - TODO_WEBHOOK_TIMEOUT_SECONDS=10
+  - TODO_WEBHOOK_RETRY_MAX_ATTEMPTS=3
+```
+
+### Usage
+
+**Task workspace (`/`)** — create, edit and delete tasks. The start time is required, the deadline optional, and each can be a specific time or an all-day value. The daily toggle controls recurring pushes. The overview row shows total, pending start, pending deadline and webhook state.
+
+**Timeline (`/tasks`)** — tasks ordered by start time, with a dot for the start and a dash for the deadline, plus a manual refresh button.
+
+**Webhook masking** — `GET /api/settings` returns a masked URL such as `https://open.feishu.cn/.../****abcd` plus a `webhook_configured` flag; the plaintext never leaves the server. Leaving the input empty keeps the stored URL, and echoing the mask back makes the server resolve the real value rather than overwrite it.
+
+**Token mode** — on a 401/403 the page shows a token prompt. The token is kept in `sessionStorage` only: it disappears when the tab closes and is never written to cookies or `localStorage`. Rotating the token means changing `TODO_API_TOKEN` and restarting.
+
+**Time zone and precision** — everything is interpreted and displayed in `Asia/Shanghai`. A naive `2026-12-14T09:00` means 09:00 Beijing time; all-day starts normalize to `00:00` and all-day deadlines to `23:59`. Comparisons are minute-based, so a tick at `17:00:30` still handles the 17:00 reminder.
+
+**Rescheduling and catch-up** — editing only the title leaves reminder state untouched; changing a start or deadline resets just that reminder and the daily marker. Start/deadline reminders missed while the service was down are still delivered within the one-hour window; anything older is skipped.
+
+### API
+
+Pages and static assets are anonymous; every `/api/*` route goes through the auth middleware, whose mode depends on `TODO_API_TOKEN`.
+
+| Method | Path | Auth | Description |
+| --- | --- | --- | --- |
+| `GET` | `/` | none | Task workspace page; also sets the `todo_csrf` cookie |
+| `GET` | `/tasks` | none | Timeline page |
+| `GET` | `/api/tasks` | token / CSRF | All tasks ordered by start, deadline, then id |
+| `POST` | `/api/tasks` | token / CSRF | Create a task; returns `201` with the task |
+| `PUT` | `/api/tasks/{id}` | token / CSRF | Partial update, omitted fields unchanged; `404` if missing |
+| `DELETE` | `/api/tasks/{id}` | token / CSRF | Delete a task; returns `204` |
+| `GET` | `/api/settings` | token / CSRF | Read settings; webhook is masked |
+| `POST` | `/api/settings` | token / CSRF | Save webhook, lead minutes and daily time; all three required |
+| `POST` | `/api/settings/test` | token / CSRF | Send a test message; `400` with a reason on failure |
+| `GET` | `/static/*` | none | Static assets, served with `Cache-Control: no-store` |
+
+Request fields are defined in `app/models.py`: tasks take `title` (1–200 chars), `description` (max 2000), `start_at`, `start_all_day`, `end_at`, `end_all_day` and `daily_reminder`; settings take `webhook_url`, `deadline_notice_minutes` (`1`–`10080`) and `daily_reminder_time` (`HH:MM`).
+
+Interactive API docs are intentionally disabled: `docs_url`, `redoc_url` and `openapi_url` are `None`, so `/docs`, `/redoc` and `/openapi.json` return 404. Export the schema locally when you need it:
 
 ```bash
-git pull
-docker compose up -d --build
+python -c "import json; from app.main import app; print(json.dumps(app.openapi(), ensure_ascii=False, indent=2))" > openapi.local.json
 ```
 
-数据库会在启动时自动补齐新增的列和索引，不需要手工迁移。建议升级前先备份数据；如果数据库版本比程序新，启动时会报错，此时需要升级程序而不是修改数据库。
+### Security
 
-## 常见问题
+- **Webhook SSRF controls** — HTTPS only unless explicitly relaxed; the host must be `open.feishu.cn`, `open.larksuite.com` or listed in `TODO_ALLOWED_WEBHOOK_HOSTS`; official hosts must use the `/open-apis/bot/v2/hook/` prefix; embedded credentials and fragments are rejected; IP literals outside public routed space (loopback, private, link-local, cloud metadata) are refused unless `TODO_ALLOW_PRIVATE_WEBHOOK_HOSTS` is set.
+- **Egress behaviour** — redirects are disabled, responses are read up to 64 KiB, and transport errors are logged server-side while callers receive a fixed message, so proxy or DNS topology never leaks through the API.
+- **Success criteria** — besides an HTTP status below 400, the response must be a JSON object with `code` (or `StatusCode`) equal to `0`. An HTTP 200 with a business error is never marked as sent.
+- **Credential comparison** — the API token and CSRF nonce are compared with `hmac.compare_digest`; a missing credential yields 401 (with `WWW-Authenticate: Bearer` in token mode), a mismatch 403.
+- **Limits of local mode** — the CSRF double submit only proves the caller can read a first-party cookie; it does not identify a user. Any client that can reach the port can fetch the cookie and then read or write tasks and settings. Set `TODO_API_TOKEN` when you need real access control.
+- **Cross-site rejection** — when `Origin` is present its hostname must match `Host` or be `127.0.0.1` / `localhost` / `::1`; `Origin: null` is always rejected.
+- **Response headers** — every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and a CSP without `unsafe-inline`, `unsafe-eval` or third-party origins.
+- **Sensitive data** — settings responses contain only the masked webhook, `TODO_FEISHU_WEBHOOK_SECRET` is never stored or returned, and logs never print a full webhook URL.
+- **What is absent** — no multi-user model, no roles, no session login and no built-in rate limiting; the webhook is stored in plaintext in SQLite; the retry breaker lives in process memory, so multiple workers count independently. Put rate limiting and multi-tenancy in a reverse proxy if you need them.
 
-**提示「python 不是内部或外部命令」怎么办？**
+### Project layout
 
-说明 Python 没有加入系统 PATH。重新运行 Python 安装包，选择 Modify，勾选 **Add python.exe to PATH**；或者尝试使用 `py` 命令。也可以重新安装 Python。
-
-**PowerShell 提示禁止运行脚本怎么办？**
-
-执行：
-
-```powershell
-Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
-```
-
-然后重新激活虚拟环境。只对当前用户生效，不会影响其他账户。
-
-**pip 安装依赖很慢或失败怎么办？**
-
-先确认网络可以访问 PyPI。国内网络可以使用镜像：
-
-```bash
-pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
-```
-
-如果公司网络需要代理，请先配置 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量。
-
-**启动时提示端口被占用怎么办？**
-
-说明 8000 端口已经被其他程序使用。换一个端口即可：
-
-```bash
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8001
-```
-
-然后访问 `http://127.0.0.1:8001`。Docker 用户同理，修改 `docker-compose.yml` 中的端口映射。
-
-**浏览器打不开页面怎么办？**
-
-1. 确认终端里的服务仍在运行，没有报错退出。
-2. 确认地址是 `http://127.0.0.1:8000`，不是 `https`。
-3. 如果修改过端口，使用新端口访问。
-4. 查看终端日志中的错误信息，常见原因是依赖没有安装完整。
-
-**关闭终端后为什么没有提醒了？**
-
-提醒服务运行在终端里，关闭终端就会停止服务。请保持终端窗口打开，或使用 Docker / 后台运行方式。电脑休眠或关机期间也不会发送提醒。
-
-**没有收到飞书提醒怎么办？**
-
-1. 在「提醒设置」中点击「测试推送」，确认能否收到测试消息。
-2. 检查 Webhook 地址是否完整、是否被清空。
-3. 确认电脑可以访问飞书（公司网络或代理可能拦截）。
-4. 查看终端日志中的 `Failed to send` 或 `business failure` 信息。
-5. 确认任务时间已经到了，并且后台仍在运行。
-
-**Webhook 返回 200，但飞书群里没有消息？**
-
-程序会进一步检查飞书返回体中的业务状态码。返回 200 只代表 HTTP 请求成功，不一定代表消息发送成功；具体失败原因会写入终端日志。
-
-**局域网访问不了怎么办？**
-
-检查启动命令是否使用 `--host 0.0.0.0`、Docker 端口映射是否绑定 `127.0.0.1`、电脑防火墙是否放行 8000 端口，以及设备是否在同一局域网。详见[方式三：局域网访问](#方式三局域网访问)。
-
-**Docker 命令找不到，或者容器启动后立刻退出怎么办？**
-
-先确认 Docker Desktop 已经启动，并且 `docker --version` 有输出。容器启动失败时查看日志：
-
-```bash
-docker compose logs app
-```
-
-常见原因是 8000 端口被占用，修改端口映射后重新执行 `docker compose up -d`。
-
-**数据会丢吗？**
-
-任务保存在本机 SQLite 文件或 Docker 卷中，正常关闭和重启不会丢失。删除项目文件夹、执行 `docker compose down -v`、或手动删除数据库文件会丢失数据，建议定期备份。
-
-**时间显示不一致怎么办？**
-
-后端、前端与提醒计算统一使用北京时间，请以此为准；服务器或电脑本身的时区设置不会影响任务时间。
-
-## 项目结构
+<details>
+<summary>Expand the tree</summary>
 
 ```text
-app/
-  main.py             # FastAPI 入口、路由与中间件
-  database.py         # SQLite 访问、建表迁移与提醒认领
-  models.py           # Pydantic 数据模型与校验
-  reminder.py         # 后台提醒线程与飞书推送
-  webhook_security.py # Webhook URL 安全策略
-  timezone.py         # 北京时间工具
-  data/               # SQLite 数据目录（运行时生成）
-static/
-  index.html          # 任务管理页面
-  tasks.html          # 时间线页面
-  app.js              # 任务管理页面逻辑
-  tasks.js            # 时间线页面逻辑
-  styles.css          # 页面样式
-tests/                # API、数据库与提醒服务回归测试
+todo-reminder/
+├── app/
+│   ├── main.py              # FastAPI app, routes, security headers, CSP
+│   ├── api_auth.py          # Token mode / same-origin CSRF middleware
+│   ├── database.py          # SQLite access, migrations, reminder claims
+│   ├── models.py            # Pydantic models and validation
+│   ├── reminder.py          # Worker thread, signing, retries, breaker
+│   ├── webhook_security.py  # Webhook allow-list and SSRF guard
+│   ├── timezone.py          # Asia/Shanghai helpers
+│   └── data/                # Runtime SQLite directory
+├── static/
+│   ├── index.html           # Task workspace
+│   ├── tasks.html           # Timeline
+│   ├── app.js               # Workspace logic
+│   ├── tasks.js             # Timeline logic
+│   ├── api_client.js        # Shared CSRF / token fetch wrapper
+│   ├── mast.js              # Header date
+│   └── styles.css           # Site styles
+├── tests/                   # API, auth, database, reminder, webhook tests
+├── Dockerfile
+├── docker-compose.yml
+├── .env.example
+├── requirements.txt
+├── requirements-dev.txt
+└── pyproject.toml           # ruff rule set
 ```
 
-## 运行测试
+</details>
 
-如果你修改了代码，可以运行回归测试：
+### FAQ
 
-```bash
-pip install -r requirements-dev.txt
-python -m unittest discover -s tests -v
-python -m compileall -q app tests
-```
+**I changed `TODO_WEBHOOK_RETRY_*` in `.env` but Docker ignores it.**
 
-测试覆盖任务 API 增删改查与部分更新、数据库提醒认领与迁移、提醒时间边界、Webhook 安全策略等。
+`docker-compose.yml` forwards only four variables; everything else must be added to `environment` before `docker compose up -d`. A plain Python run does not read `.env` either — export the variables or use `set -a; . ./.env; set +a`.
 
-## API 速览
+**Feishu returns 200 but no message arrives.**
 
-| 方法 | 路径 | 用途 |
-| --- | --- | --- |
-| `GET` | `/api/tasks` | 获取全部任务 |
-| `POST` | `/api/tasks` | 新建任务 |
-| `PUT` | `/api/tasks/{id}` | 更新任务（支持部分字段） |
-| `DELETE` | `/api/tasks/{id}` | 删除任务 |
-| `GET` | `/api/settings` | 读取提醒设置 |
-| `POST` | `/api/settings` | 保存提醒设置 |
-| `POST` | `/api/settings/test` | 发送 Webhook 测试消息 |
+HTTP 200 only means the request was accepted. The service also checks the business code; look for `business failure` or `Failed to send` in the logs. Typical causes: the bot was removed from the group, the webhook was reset, signing is enabled on the bot but `TODO_FEISHU_WEBHOOK_SECRET` is unset, or the local clock is significantly off.
 
-接口文档不对外暴露：`app/main.py:136-138` 把 `docs_url`、`redoc_url`、`openapi_url` 全部设为
-`None`，所以 `/docs`、`/redoc`、`/openapi.json` 三个地址都返回 404（由
-`tests/test_api.py:255` 锁死）。`/docs`、`/redoc` 会加载 CDN 资源并注入内联脚本，与本站严格的
-`Content-Security-Policy` 不可共存；`/openapi.json` 虽是纯 JSON，但匿名可读会把完整路由图与
-请求/响应模型交给未授权方（详见 `CHANGELOG.md`「变更」一节）。
+**The page asks for an access token, or the API returns 401/403.**
 
-查接口请直接读 `app/models.py` 的 Pydantic 类型标注与 `tests/test_api.py` 的用例。
-需要机器可读的 OpenAPI 契约时，在本地 Python 会话里导出，不经 HTTP 暴露：
+The deployment sets `TODO_API_TOKEN`. Paste the token into the prompt; it is scoped to the current tab, so a new tab needs it again. A 403 can also come from a cross-site `Origin` or a missing CSRF cookie, so load the page normally first.
 
-```bash
-.venv/bin/python -c "import json; from app.main import app; print(json.dumps(app.openapi(), ensure_ascii=False, indent=2))" > openapi.local.json
-```
+**Why weren't all reminders delivered after a night of downtime?**
 
-## 安全建议
+Start and deadline reminders older than `TODO_STALE_REMINDER_WINDOW_SECONDS` (one hour by default) are marked handled to avoid a burst of stale messages, and daily reminders never outlive the deadline. Raise the window if you need a longer catch-up period, accepting the larger burst.
 
-- 接口鉴权由环境变量 `TODO_API_TOKEN` 决定：**留空 = 本地模式**，页面要求一次同源 CSRF 双提交即可读写，适合个人或内网；**设了值 = 令牌模式**，全部 `/api/*` 都要 `Authorization: Bearer <token>` 或 `X-API-Token: <token>`，浏览器端令牌只存 `sessionStorage`。两种模式都拒绝跨站请求。默认只监听本机 `127.0.0.1`。
-- 要在局域网或公网共享，先按 [`.env.example`](.env.example) 设置高强度 `TODO_API_TOKEN`（`python -c "import secrets;print(secrets.token_urlsafe(32))"`），再放在带 TLS 和访问控制的反向代理之后；未设令牌就监听非回环地址，等于把设置页里的飞书 Webhook URL 公开出去。
-- 飞书 Webhook 属于敏感凭据，请避免写入代码仓库、日志或公开截图。
-- API 响应已设置 `Cache-Control: no-store`，减少浏览器或代理缓存敏感设置的风险。
-- 页面响应附带 `X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy` 等安全头。
+**How do I change the port or expose it on the LAN?**
 
-## 参与贡献
+Change `--port` for local runs, or the port mapping in `docker-compose.yml` for Docker. Before listening on a non-loopback address, set `TODO_API_TOKEN` and preferably put the service behind a TLS-terminating reverse proxy with access control; otherwise the webhook stored in settings is effectively public.
 
-**提 Issue**
+### Contributing and license
 
-用 [Bug 反馈](.github/ISSUE_TEMPLATE/bug_report.yml) 或 [功能建议](.github/ISSUE_TEMPLATE/feature_request.yml) 模板，写清版本（见 [`CHANGELOG.md`](CHANGELOG.md) 顶部）、复现步骤、期望结果与实际结果。贴日志或截图前请删掉飞书机器人 Webhook 地址（URL 里的 token 等同于口令）、第三方 API Key、`*.db` 数据库文件以及真实待办内容。
-
-**提 PR**
-
-先开 Issue 说清动机，再从 `main` 切 `fix/…`、`feat/…` 分支；PR 描述按 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) 填写，命令输出贴原文，不写「已测试」。
-
-**代码风格与测试**
-
-沿用现有分层（`app/main.py` 应用与路由、`app/` 下的数据库与推送模块、`tests/` 下按模块一一对应），Python 3.11；注释、日志与用户可见文案用中文。ruff 规则集钉在 [`pyproject.toml`](pyproject.toml)，只允许在该文件里显式放开规则，不要在代码里堆 `noqa` 绕过。提交前跑：
-
-```bash
-python -m compileall -q app tests
-python -m ruff check .
-python -m unittest discover -s tests -v
-```
-
-当前快照实测 `ruff check .` 输出 `All checks passed!`，测试输出 `Ran 105 tests ... OK`。
-
-**行为准则**
-
-参与 issue、PR、评审与讨论即视为同意遵守 [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)。行为准则事件不要写成公开细节，请按该文件的报告入口提交；安全问题不要开公开 issue，请按 [`SECURITY.md`](SECURITY.md) 私密上报。
-
-## 技术栈
-
-Python 3.11 · FastAPI · Pydantic · SQLite · 原生 HTML / CSS / JavaScript · Docker
+- Run the same checks as CI before opening a PR: `python -m pytest -q`, `ruff check .`, `ruff format --check .` (install `requirements-dev.txt` first).
+- Pin new dependencies in `requirements.txt`; `fastapi`, `starlette` and `pydantic` must be upgraded together.
+- Update the configuration table and `.env.example` when adding variables, and `CHANGELOG.md` for behaviour changes.
+- Report security issues privately as described in `SECURITY.md`, not in a public issue. Participation is covered by `CODE_OF_CONDUCT.md`.
+- Released under the [MIT License](LICENSE), Copyright (c) 2026 Qianxia666.
