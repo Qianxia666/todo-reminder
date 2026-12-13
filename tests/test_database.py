@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import sqlite3
+import tempfile
 import threading
 import time
-import tempfile
 import unittest
 from datetime import datetime
-from unittest.mock import patch
 from pathlib import Path
+from unittest.mock import patch
 
 from app import database
 from app.timezone import BEIJING_TZ
@@ -108,11 +108,17 @@ class NotificationClaimTests(unittest.TestCase):
 
     def test_invalid_runtime_values_fall_back_to_safe_defaults(self) -> None:
         with patch.dict("os.environ", {"TODO_SQLITE_TIMEOUT_SECONDS": "not-a-number"}):
-            self.assertEqual(database._env_float("TODO_SQLITE_TIMEOUT_SECONDS", 30.0, minimum=0.1), 30.0)
+            self.assertEqual(
+                database._env_float("TODO_SQLITE_TIMEOUT_SECONDS", 30.0, minimum=0.1), 30.0
+            )
         with patch.dict("os.environ", {"TODO_SQLITE_TIMEOUT_SECONDS": "nan"}):
-            self.assertEqual(database._env_float("TODO_SQLITE_TIMEOUT_SECONDS", 30.0, minimum=0.1), 30.0)
+            self.assertEqual(
+                database._env_float("TODO_SQLITE_TIMEOUT_SECONDS", 30.0, minimum=0.1), 30.0
+            )
         with patch.dict("os.environ", {"TODO_SQLITE_BUSY_TIMEOUT_MS": "-5"}):
-            self.assertEqual(database._env_int("TODO_SQLITE_BUSY_TIMEOUT_MS", 30000, minimum=0), 30000)
+            self.assertEqual(
+                database._env_int("TODO_SQLITE_BUSY_TIMEOUT_MS", 30000, minimum=0), 30000
+            )
 
     def test_only_one_worker_can_claim_and_completed_slot_stays_closed(self) -> None:
         task = self._create_task()
@@ -122,11 +128,34 @@ class NotificationClaimTests(unittest.TestCase):
         token = database.claim_notification_with_token(task_id, "start", key, 90)
         self.assertIsNotNone(token)
         self.assertIsNone(database.claim_notification_with_token(task_id, "start", key, 90))
-        self.assertTrue(
-            database.complete_notification(task_id, "start", key, claim_token=token)
-        )
+        self.assertTrue(database.complete_notification(task_id, "start", key, claim_token=token))
         self.assertTrue(database.get_task(task_id)["start_notified"])
         self.assertIsNone(database.claim_notification_with_token(task_id, "start", key, 90))
+
+    def test_concurrent_claims_grant_exactly_one_owner(self) -> None:
+        task = self._create_task()
+        task_id = int(task["id"])
+        key = str(task["start_at"])
+        workers = 8
+        barrier = threading.Barrier(workers)
+        results: list[str | None] = []
+        results_lock = threading.Lock()
+
+        def claim() -> None:
+            barrier.wait()
+            token = database.claim_notification_with_token(task_id, "start", key, 90)
+            with results_lock:
+                results.append(token)
+
+        threads = [threading.Thread(target=claim) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+            self.assertFalse(thread.is_alive())
+
+        self.assertEqual(len([token for token in results if token]), 1)
+        self.assertEqual(len([token for token in results if token is None]), workers - 1)
 
     def test_stale_schedule_key_cannot_be_claimed_or_completed(self) -> None:
         task = self._create_task()
@@ -147,7 +176,9 @@ class NotificationClaimTests(unittest.TestCase):
         self.assertFalse(database.get_task(task_id)["start_notified"])
         self.assertIsNone(database.claim_notification_with_token(task_id, "start", old_key, 90))
         self.assertIsNotNone(
-            database.claim_notification_with_token(task_id, "start", "2026-07-19T11:00:00+08:00", 90)
+            database.claim_notification_with_token(
+                task_id, "start", "2026-07-19T11:00:00+08:00", 90
+            )
         )
 
     def test_daily_claim_key_rejects_stale_schedule_snapshot(self) -> None:
@@ -166,11 +197,15 @@ class NotificationClaimTests(unittest.TestCase):
         current = database.get_task(task_id)
         self.assertIsNotNone(current)
         current_key = database.daily_notification_key(current, today)  # type: ignore[arg-type]
-        self.assertIsNotNone(database.claim_notification_with_token(task_id, "daily", current_key, 90))
+        self.assertIsNotNone(
+            database.claim_notification_with_token(task_id, "daily", current_key, 90)
+        )
 
     def test_task_database_helpers_reject_unknown_columns(self) -> None:
         with self.assertRaises(ValueError):
-            database.create_task({"title": "unsafe", "start_at": "2026-07-19T10:00:00+08:00", "oops": 1})
+            database.create_task(
+                {"title": "unsafe", "start_at": "2026-07-19T10:00:00+08:00", "oops": 1}
+            )
 
         task = self._create_task()
         with self.assertRaises(ValueError):
@@ -268,7 +303,7 @@ class NotificationClaimTests(unittest.TestCase):
         task = self._create_task()
         task_id = int(task["id"])
         first_entered = threading.Event()
-        errors: list[BaseException] = []
+        errors: list[Exception] = []
 
         def first_mutation(existing):
             first_entered.set()
@@ -278,7 +313,9 @@ class NotificationClaimTests(unittest.TestCase):
         def worker_one() -> None:
             try:
                 database.mutate_task(task_id, first_mutation)
-            except BaseException as exc:
+            # 线程内异常不收集会被静默丢弃；收窄为具体异常类型会漏掉 AssertionError/TypeError
+            # 等真实回归，故此处刻意兜底，统一交主线程 assertEqual(errors, []) 断言。
+            except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
 
         def worker_two() -> None:
@@ -286,9 +323,13 @@ class NotificationClaimTests(unittest.TestCase):
                 first_entered.wait(timeout=1)
                 database.mutate_task(
                     task_id,
-                    lambda existing: _build_task_mutation(existing, {"description": "Second change"}),
+                    lambda existing: _build_task_mutation(
+                        existing, {"description": "Second change"}
+                    ),
                 )
-            except BaseException as exc:
+            # 线程内异常不收集会被静默丢弃；收窄为具体异常类型会漏掉 AssertionError/TypeError
+            # 等真实回归，故此处刻意兜底，统一交主线程 assertEqual(errors, []) 断言。
+            except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
 
         thread_one = threading.Thread(target=worker_one)
@@ -305,6 +346,71 @@ class NotificationClaimTests(unittest.TestCase):
         self.assertIsNotNone(updated)
         self.assertEqual(updated["title"], "First change")
         self.assertEqual(updated["description"], "Second change")
+
+
+class StaleReminderExpiryTests(unittest.TestCase):
+    """错过时间窗太久的提醒必须作废，而不是重启后一次性补推给用户。"""
+
+    NOW = datetime(2026, 7, 19, 12, 0, tzinfo=BEIJING_TZ)
+    WINDOW_SECONDS = 3600
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        database.DB_PATH = Path(self.temp_dir.name) / "stale.db"
+        database.init_db()
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def _create_task(self, start_at: str, end_at: str | None) -> int:
+        task = database.create_task(
+            {
+                "title": "Stale window",
+                "description": None,
+                "start_at": start_at,
+                "start_all_day": 0,
+                "end_at": end_at,
+                "end_all_day": 0,
+                "daily_reminder": 0,
+            }
+        )
+        return int(task["id"])
+
+    def test_reminders_older_than_the_window_are_retired_not_left_pending(self) -> None:
+        stale_id = self._create_task("2026-07-18T10:00:00+08:00", "2026-07-19T10:59:00+08:00")
+        fresh_id = self._create_task("2026-07-19T11:30:00+08:00", "2026-07-19T13:00:00+08:00")
+
+        retired = database.expire_stale_notifications(self.WINDOW_SECONDS, now=self.NOW)
+
+        self.assertEqual(retired, 2)
+        stale = database.get_task(stale_id)
+        self.assertIsNotNone(stale)
+        assert stale is not None
+        self.assertTrue(stale["start_notified"])
+        self.assertTrue(stale["end_notified"])
+        fresh = database.get_task(fresh_id)
+        self.assertIsNotNone(fresh)
+        assert fresh is not None
+        self.assertFalse(fresh["start_notified"])
+        self.assertFalse(fresh["end_notified"])
+
+    def test_retired_reminders_never_reach_the_worker_list(self) -> None:
+        self._create_task("2026-07-18T10:00:00+08:00", "2026-07-19T10:59:00+08:00")
+
+        database.expire_stale_notifications(self.WINDOW_SECONDS, now=self.NOW)
+
+        self.assertEqual(database.list_tasks_for_reminders(), [])
+
+    def test_daily_reminders_are_not_retired_by_the_window(self) -> None:
+        task_id = self._create_task("2026-07-18T10:00:00+08:00", "2026-07-18T10:30:00+08:00")
+        database.update_task(task_id, {"daily_reminder": 1})
+
+        database.expire_stale_notifications(self.WINDOW_SECONDS, now=self.NOW)
+
+        updated = database.get_task(task_id)
+        self.assertIsNotNone(updated)
+        assert updated is not None
+        self.assertIsNone(updated["last_daily_notified"])
 
 
 if __name__ == "__main__":

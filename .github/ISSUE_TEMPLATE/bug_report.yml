@@ -1,0 +1,124 @@
+name: Bug 报告
+description: 报告可复现的故障（任务 API、页面、提醒调度、飞书推送、Docker 部署）
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。提 Issue 前请先确认：
+
+        - 已查阅 README 的「常见问题」与「部署完成检查清单」，排除环境与配置问题；
+        - **安全问题不要在这里提**。鉴权缺失、SSRF、Webhook token 泄露等请按
+          [SECURITY.md](https://github.com/Qianxia666/todo-reminder/blob/main/SECURITY.md)
+          的私下渠道报告；
+        - 公开 Issue 里不要贴可复现攻击细节、真实 Webhook URL、token 或数据库文件。
+
+  - type: dropdown
+    id: deploy_mode
+    attributes:
+      label: 部署方式
+      description: 你是在哪种方式下运行服务的？
+      options:
+        - 本机运行（python -m uvicorn app.main:app）
+        - Docker Compose（docker compose up）
+        - Docker 单容器（docker run，未使用 Compose）
+        - 局域网访问（0.0.0.0 或反向代理）
+        - 仅本地开发 / 只跑测试，未启动服务
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 操作系统、Python 或 Docker 版本；页面问题请附浏览器与版本
+      placeholder: "例如：Windows 11 / Python 3.12.4 / Chrome 131，或 Ubuntu 24.04 / Docker 27.3"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本或 commit
+      description: CHANGELOG 中的版本号，或 `git rev-parse --short HEAD` 的短哈希
+      placeholder: "例如：1.0.0 或 3f2a9c1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 出问题的功能
+      description: 选择最接近的一项；跨多个模块时选触发点
+      options:
+        - 任务管理页面（/）
+        - 时间线页面（/tasks）
+        - 任务 API（/api/tasks）
+        - 提醒配置与设置（/api/settings）
+        - 提醒调度（开始提醒 / 截止前提醒 / 每日提醒）
+        - 飞书推送与签名
+        - 数据库与旧库升级
+        - Docker / 部署 / 局域网访问
+        - 文档
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 写出最小可复现步骤。偶发问题请说明大致概率与触发条件。
+      placeholder: |
+        1. 打开 http://127.0.0.1:8000/
+        2. 新建任务，开始时间设为 5 分钟后
+        3. 配置 Webhook 后点击「测试」
+        4. 等待 30 秒轮询周期后观察提醒状态
+      render: markdown
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+      description: 你期望发生什么？可引用 README 的提醒规则，或 `app/models.py` / `tests/test_api.py` 中的接口契约（/docs 已关闭）
+      placeholder: 例如：任务到开始时间后 30 秒内发出一次飞书消息，且 start_notified 置为 1
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      description: 实际发生了什么？有错误提示请贴原文，不要转述
+      placeholder: 例如：等待 5 分钟仍未推送，页面显示「已提醒」但飞书没收到消息
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与报错
+      description: |
+        粘贴 uvicorn 控制台输出、浏览器控制台报错，或 `docker compose logs` 的相关片段。
+        Webhook 地址请写成 https://open.feishu.cn/open-apis/bot/v2/hook/***（保留路径结构、去掉 token）。
+        确实没有日志请写「无」，不要留空。
+      placeholder: |
+        $ docker compose logs --tail=50
+        ...
+      render: shell
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索过现有 Issue，没有重复报告。
+          required: true
+        - label: 我已对照 SECURITY.md 的「已知限制」，确认这不是无鉴权、无限流、Webhook 明文存储等设计边界。
+          required: true
+        - label: 日志、截图与配置中不含真实 Webhook URL、token 或数据库内容。
+          required: true

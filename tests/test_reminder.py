@@ -2,15 +2,24 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import unittest
 from datetime import datetime, time
 from email.message import Message
+from pathlib import Path
+from typing import Self
 from unittest.mock import Mock, patch
+from urllib.error import URLError
 
+from app import database
 from app.reminder import (
     MAX_WEBHOOK_RESPONSE_BYTES,
     MIN_CLAIM_TTL_SECONDS,
     ReminderService,
+    WebhookDispatcher,
+    WebhookRetryPolicy,
+    _build_webhook_payload,
+    _feishu_signature,
     _parse_datetime,
     _parse_hhmm,
     _post_webhook_text,
@@ -36,6 +45,16 @@ def _task(**overrides: object) -> dict[str, object]:
     return task
 
 
+def _no_sleep_dispatcher(policy: WebhookRetryPolicy | None = None) -> WebhookDispatcher:
+    """Dispatcher whose backoff waits are recorded instead of blocking tests."""
+    delays: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    return WebhookDispatcher(policy or WebhookRetryPolicy(), sleep=fake_sleep)
+
+
 class DailyReminderBoundaryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.service = ReminderService()
@@ -57,7 +76,9 @@ class DailyReminderBoundaryTests(unittest.TestCase):
         now = datetime(2026, 7, 19, 17, 0, 30, tzinfo=BEIJING_TZ)
         end_minute_reminder = time(17, 0, tzinfo=BEIJING_TZ)
         with patch.object(self.service, "_send_task_notification") as send:
-            self.service._handle_daily(_task(), now, "https://example.com/hook", end_minute_reminder)
+            self.service._handle_daily(
+                _task(), now, "https://example.com/hook", end_minute_reminder
+            )
         send.assert_called_once()
 
     def test_sends_once_inside_task_window_after_reminder_time(self) -> None:
@@ -71,11 +92,127 @@ class DailyReminderBoundaryTests(unittest.TestCase):
         self.assertEqual(send.call_args.kwargs["daily_date"], "2026-07-19")
 
 
+class ReminderLifecycleTests(unittest.TestCase):
+    """Due-time, timezone and repeat-trigger semantics of the three reminder kinds."""
+
+    def setUp(self) -> None:
+        self.service = ReminderService()
+        self.reminder_time = time(9, 0, tzinfo=BEIJING_TZ)
+
+    def test_start_reminder_waits_for_start_and_honours_flagged_slot(self) -> None:
+        task = _task(start_at="2026-07-19T10:00:00+08:00")
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_start(
+                task,
+                datetime(2026, 7, 19, 9, 59, 59, tzinfo=BEIJING_TZ),
+                "https://example.com/hook",
+            )
+        send.assert_not_called()
+
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_start(
+                task, datetime(2026, 7, 19, 10, 0, 0, tzinfo=BEIJING_TZ), "https://example.com/hook"
+            )
+        send.assert_called_once()
+
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_start(
+                _task(start_notified=True),
+                datetime(2026, 7, 19, 10, 0, 0, tzinfo=BEIJING_TZ),
+                "https://example.com/hook",
+            )
+        send.assert_not_called()
+
+    def test_deadline_reminder_opens_at_lead_time_not_earlier(self) -> None:
+        task = _task(end_at="2026-07-19T17:00:00+08:00")
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_deadline(
+                task,
+                datetime(2026, 7, 19, 16, 29, tzinfo=BEIJING_TZ),
+                "https://example.com/hook",
+                30,
+            )
+        send.assert_not_called()
+
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_deadline(
+                task,
+                datetime(2026, 7, 19, 16, 30, tzinfo=BEIJING_TZ),
+                "https://example.com/hook",
+                30,
+            )
+        send.assert_called_once()
+
+    def test_utc_stored_end_time_is_compared_as_an_instant(self) -> None:
+        # 09:00Z is 17:00 Asia/Shanghai: the daily window must close on the
+        # instant, not on the literal clock digits stored in SQLite.
+        task = _task(end_at="2026-07-19T09:00:00+00:00")
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_daily(
+                task,
+                datetime(2026, 7, 19, 17, 0, 30, tzinfo=BEIJING_TZ),
+                "https://example.com/hook",
+                self.reminder_time,
+            )
+        send.assert_called_once()
+
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_daily(
+                task,
+                datetime(2026, 7, 19, 17, 1, 0, tzinfo=BEIJING_TZ),
+                "https://example.com/hook",
+                self.reminder_time,
+            )
+        send.assert_not_called()
+
+    def test_all_day_task_is_still_remindable_in_its_final_minute(self) -> None:
+        # All-day ends normalize to 23:59 (app/models.py:30-39); the final minute
+        # of the day must not be lost to the second-precision end comparison.
+        task = _task(
+            start_at="2026-07-19T00:00:00+08:00",
+            start_all_day=True,
+            end_at="2026-07-19T23:59:00+08:00",
+            end_all_day=True,
+        )
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_daily(
+                task,
+                datetime(2026, 7, 19, 23, 59, 30, tzinfo=BEIJING_TZ),
+                "https://example.com/hook",
+                time(23, 59, tzinfo=BEIJING_TZ),
+            )
+        send.assert_called_once()
+
+    def test_daily_reminder_does_not_repeat_for_the_same_day(self) -> None:
+        task = _task(last_daily_notified="2026-07-19")
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_daily(
+                task,
+                datetime(2026, 7, 19, 10, 30, tzinfo=BEIJING_TZ),
+                "https://example.com/hook",
+                self.reminder_time,
+            )
+        send.assert_not_called()
+
+    def test_daily_reminder_requires_opt_in(self) -> None:
+        task = _task(daily_reminder=False)
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_daily(
+                task,
+                datetime(2026, 7, 19, 10, 30, tzinfo=BEIJING_TZ),
+                "https://example.com/hook",
+                self.reminder_time,
+            )
+        send.assert_not_called()
+
+
 class NotificationSendTests(unittest.TestCase):
     def test_uses_claim_owner_token_for_completion(self) -> None:
         service = ReminderService()
         with (
-            patch("app.reminder.database.claim_notification_with_token", return_value="owner-token"),
+            patch(
+                "app.reminder.database.claim_notification_with_token", return_value="owner-token"
+            ),
             patch("app.reminder._post_webhook_text", return_value=(True, "ok")),
             patch("app.reminder.database.complete_notification", return_value=True) as complete,
             patch("app.reminder.database.release_notification_claim") as release,
@@ -89,9 +226,13 @@ class NotificationSendTests(unittest.TestCase):
         release.assert_not_called()
 
     def test_failed_webhook_releases_only_its_own_claim(self) -> None:
-        service = ReminderService()
+        # Retries are exercised in tests/test_webhook_retry.py; here only the
+        # claim bookkeeping matters, so the sleeper is a no-op.
+        service = ReminderService(webhook_dispatcher=_no_sleep_dispatcher())
         with (
-            patch("app.reminder.database.claim_notification_with_token", return_value="owner-token"),
+            patch(
+                "app.reminder.database.claim_notification_with_token", return_value="owner-token"
+            ),
             patch("app.reminder._post_webhook_text", return_value=(False, "unavailable")),
             patch("app.reminder.database.release_notification_claim") as release,
         ):
@@ -101,6 +242,58 @@ class NotificationSendTests(unittest.TestCase):
 
         self.assertFalse(result)
         release.assert_called_once_with(1, "start", "2026-07-19T10:00:00+08:00", "owner-token")
+
+
+class WebhookRetryTests(unittest.TestCase):
+    """交付语义：重试发生在一次投递内部（有退避、有上限），不是每个周期重来一次。"""
+
+    def test_single_attempt_per_call_so_no_infinite_inner_retry(self) -> None:
+        opener = Mock(side_effect=URLError("boom"))
+        with patch("app.reminder._open_webhook_request", opener):
+            success, detail = _post_webhook_text(
+                "https://open.feishu.cn/open-apis/bot/v2/hook/test", "hello"
+            )
+        self.assertFalse(success)
+        self.assertEqual(opener.call_count, 1)
+        self.assertTrue(detail)
+
+    def test_transport_failure_detail_does_not_leak_network_topology(self) -> None:
+        # detail 会原样成为 POST /api/settings/test 的 HTTP 400 响应体。
+        leaky = "proxy at 10.0.0.5:3128 refused; resolver 10.0.0.2; errno 111"
+        opener = Mock(side_effect=URLError(leaky))
+        with patch("app.reminder._open_webhook_request", opener):
+            success, detail = _post_webhook_text(
+                "https://open.feishu.cn/open-apis/bot/v2/hook/test", "hello"
+            )
+        self.assertFalse(success)
+        self.assertNotIn("10.0.0.5", detail)
+        self.assertNotIn("10.0.0.2", detail)
+        self.assertNotIn("errno", detail)
+        self.assertIn("Webhook", detail)
+
+    def test_failure_is_retried_inside_the_delivery_not_by_reclaiming(self) -> None:
+        service = ReminderService(webhook_dispatcher=_no_sleep_dispatcher())
+        with (
+            patch(
+                "app.reminder.database.claim_notification_with_token",
+                return_value="token-1",
+            ) as claim,
+            patch(
+                "app.reminder._post_webhook_text",
+                side_effect=[(False, "boom"), (True, "ok")],
+            ) as post,
+            patch("app.reminder.database.complete_notification", return_value=True) as complete,
+            patch("app.reminder.database.release_notification_claim") as release,
+        ):
+            result = service._send_task_notification(
+                _task(), "start", "2026-07-19T10:00:00+08:00", "https://example.com/hook", "message"
+            )
+
+        self.assertTrue(result)
+        self.assertEqual(claim.call_count, 1)
+        self.assertEqual(post.call_count, 2)
+        release.assert_not_called()
+        complete.assert_called_once()
 
 
 class WorkerLifecycleTests(unittest.TestCase):
@@ -170,7 +363,7 @@ class FakeWebhookResponse:
         self.headers = Message()
         self.headers["Content-Type"] = "application/json; charset=utf-8"
 
-    def __enter__(self) -> "FakeWebhookResponse":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *args: object) -> None:
@@ -185,14 +378,24 @@ class FakeWebhookResponse:
 
 class WebhookResponseTests(unittest.TestCase):
     def test_rejects_business_error_in_successful_http_response(self) -> None:
-        with patch("app.reminder._open_webhook_request", return_value=FakeWebhookResponse({"code": 19001, "msg": "invalid"})):
-            success, detail = _post_webhook_text("https://open.feishu.cn/open-apis/bot/v2/hook/test", "hello")
+        with patch(
+            "app.reminder._open_webhook_request",
+            return_value=FakeWebhookResponse({"code": 19001, "msg": "invalid"}),
+        ):
+            success, detail = _post_webhook_text(
+                "https://open.feishu.cn/open-apis/bot/v2/hook/test", "hello"
+            )
         self.assertFalse(success)
         self.assertEqual(detail, "invalid")
 
     def test_accepts_successful_feishu_response(self) -> None:
-        with patch("app.reminder._open_webhook_request", return_value=FakeWebhookResponse({"code": 0, "msg": "ok"})):
-            success, detail = _post_webhook_text("https://open.feishu.cn/open-apis/bot/v2/hook/test", "hello")
+        with patch(
+            "app.reminder._open_webhook_request",
+            return_value=FakeWebhookResponse({"code": 0, "msg": "ok"}),
+        ):
+            success, detail = _post_webhook_text(
+                "https://open.feishu.cn/open-apis/bot/v2/hook/test", "hello"
+            )
         self.assertTrue(success)
         self.assertEqual(detail, "ok")
 
@@ -271,6 +474,135 @@ class WebhookResponseTests(unittest.TestCase):
             )
         self.assertFalse(success)
         self.assertTrue(detail)
+
+
+class FeishuSignatureTests(unittest.TestCase):
+    """出站签名：飞书机器人开启「签名校验」时必须携带 timestamp + sign。"""
+
+    URL = "https://open.feishu.cn/open-apis/bot/v2/hook/test"
+
+    def test_signature_matches_feishu_documented_algorithm(self) -> None:
+        # Vector cross-checked independently with
+        # openssl dgst -sha256 -hmac "1700000000\ntest-secret" over an empty message.
+        self.assertEqual(
+            _feishu_signature(1700000000, "test-secret"),
+            "mbm4Y4oluIPQ00qlBIhX8vAZ0EKv3nw0LuTb91jPL84=",
+        )
+
+    def test_unsigned_payload_when_no_secret_is_configured(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            payload = _build_webhook_payload("hello")
+        self.assertEqual(payload, {"msg_type": "text", "content": {"text": "hello"}})
+
+    def test_payload_is_signed_with_a_fresh_timestamp(self) -> None:
+        with patch.dict(os.environ, {"TODO_FEISHU_WEBHOOK_SECRET": "test-secret"}):
+            payload = _build_webhook_payload("hello")
+        sent_at = int(payload["timestamp"])
+        self.assertLessEqual(abs(sent_at - int(datetime.now(BEIJING_TZ).timestamp())), 60)
+        self.assertEqual(payload["sign"], _feishu_signature(sent_at, "test-secret"))
+        self.assertEqual(len(payload["sign"]), 44)
+
+    def test_timestamp_is_generated_at_send_time(self) -> None:
+        with (
+            patch.dict(os.environ, {"TODO_FEISHU_WEBHOOK_SECRET": "test-secret"}),
+            patch("app.reminder.time.time", return_value=1700000000),
+        ):
+            payload = _build_webhook_payload("hello")
+        self.assertEqual(payload["timestamp"], "1700000000")
+        self.assertEqual(payload["sign"], "mbm4Y4oluIPQ00qlBIhX8vAZ0EKv3nw0LuTb91jPL84=")
+
+    def test_secret_is_used_but_never_leaked_into_the_body(self) -> None:
+        with patch.dict(os.environ, {"TODO_FEISHU_WEBHOOK_SECRET": "s3cr3t-value"}):
+            payload = _build_webhook_payload("hello", timestamp=1700000000)
+        self.assertNotIn("s3cr3t-value", json.dumps(payload))
+        self.assertNotEqual(payload["sign"], _feishu_signature(1700000000, "other-secret"))
+
+    def test_http_body_actually_carries_the_signature(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_open(request: object) -> FakeWebhookResponse:
+            captured["body"] = json.loads(request.data)  # type: ignore[attr-defined]
+            return FakeWebhookResponse({"code": 0, "msg": "ok"})
+
+        with (
+            patch.dict(os.environ, {"TODO_FEISHU_WEBHOOK_SECRET": "test-secret"}),
+            patch("app.reminder._open_webhook_request", side_effect=fake_open),
+        ):
+            success, _ = _post_webhook_text(self.URL, "hello")
+
+        self.assertTrue(success)
+        body = captured["body"]
+        assert isinstance(body, dict)
+        self.assertEqual(body["content"], {"text": "hello"})
+        self.assertEqual(body["sign"], _feishu_signature(int(body["timestamp"]), "test-secret"))
+
+
+class StaleReminderWindowTests(unittest.TestCase):
+    """重启后不得把错过时间窗太久的提醒补推给用户。"""
+
+    NOW = datetime(2026, 7, 19, 12, 0, tzinfo=BEIJING_TZ)
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        database.DB_PATH = Path(self.temp_dir.name) / "stale-service.db"
+        database.init_db()
+        database.update_settings(
+            "https://open.feishu.cn/open-apis/bot/v2/hook/stale-window-test", 30, "09:00"
+        )
+        self.service = ReminderService()
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_run_once_retires_a_stale_task_instead_of_pushing_it(self) -> None:
+        task = database.create_task(
+            {
+                "title": "Two days late",
+                "description": None,
+                "start_at": "2026-07-17T10:00:00+08:00",
+                "start_all_day": 0,
+                "end_at": "2026-07-17T18:00:00+08:00",
+                "end_all_day": 0,
+                "daily_reminder": 0,
+            }
+        )
+
+        with (
+            patch("app.reminder.now_in_beijing", return_value=self.NOW),
+            patch.object(self.service, "_send_task_notification") as send,
+        ):
+            self.service.run_once()
+
+        send.assert_not_called()
+        updated = database.get_task(int(task["id"]))
+        self.assertIsNotNone(updated)
+        assert updated is not None
+        self.assertTrue(updated["start_notified"])
+        self.assertTrue(updated["end_notified"])
+
+    def test_run_once_still_pushes_a_reminder_inside_the_window(self) -> None:
+        task = database.create_task(
+            {
+                "title": "Just due",
+                "description": None,
+                "start_at": "2026-07-19T11:59:00+08:00",
+                "start_all_day": 0,
+                "end_at": "2026-07-19T13:00:00+08:00",
+                "end_all_day": 0,
+                "daily_reminder": 0,
+            }
+        )
+
+        with (
+            patch("app.reminder.now_in_beijing", return_value=self.NOW),
+            patch.object(self.service, "_send_task_notification") as send,
+        ):
+            self.service.run_once()
+
+        send.assert_called_once()
+        called_type = send.call_args.args[1]
+        self.assertEqual(called_type, "start")
+        self.assertEqual(send.call_args.args[0]["id"], task["id"])
 
 
 if __name__ == "__main__":

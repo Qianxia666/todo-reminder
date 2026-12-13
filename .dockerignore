@@ -1,7 +1,15 @@
 __pycache__/
 *.py[cod]
 *.sqlite3
+# 运行时数据：口径必须与 .gitignore:12-17 一致。
+# 否则 `Dockerfile:19 COPY app ./app` 会把本地 SQLite 库以及 WAL/SHM/journal
+# 副本一起打进镜像层——这些文件内含 settings.webhook_url 的 hook token 与
+# 全部任务标题/描述正文。容器启动后由 database.py:30 mkdir 重建目录。
 app/data/*.db
+app/data/*.db-*
+# `*.sqlite*` 一次覆盖主库与 `-wal` / `-shm` / `-journal` 侧文件，
+# 也顺带覆盖 `.sqlite3` 扩展名（含其侧文件）；`.gitkeep` 不含 `sqlite`，不受影响。
+app/data/*.sqlite*
 .venv/
 .env
 .env.*

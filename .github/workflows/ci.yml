@@ -1,0 +1,72 @@
+# P2 todo-reminder · CI
+#
+# 为什么现在才补：这个仓库此前 `.github/` 目录**完全不存在**（`ls -a P2` 无 `.github`），
+# 既没有 lint/test 门禁，也没有 Dependabot。`pyproject.toml` 里那套精心钉死的 ruff
+# 规则集（select 了 S 族 bandit 规则）因此**没有任何机器在执行**——规则写了但没人跑，
+# 等于没写。
+#
+# 供应链约束（硬要求）：
+#   1. 所有 `uses:` 锁 40 位 commit SHA，禁止浮动 `@v4` / `@v5`。
+#      SHA 于 2026-12-11 通过 GitHub API 取得，与 P1/P4 仓库交叉核对一致。
+#   2. `permissions: contents: read`。
+#   3. 不在 `run:` 里插值 `${{ github.event.* }}`。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: ruff (check + format)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - name: Install dev deps
+        run: pip install -r requirements-dev.txt
+      - name: ruff check (includes S family)
+        run: ruff check .
+      - name: ruff format --check
+        run: ruff format --check .
+
+  test:
+    name: pytest (python 3.11)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: pip install -r requirements-dev.txt
+      - name: Run tests
+        run: python -m pytest -q
+
+  audit:
+    name: pip-audit (requirements.txt + requirements-dev.txt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - name: Install pip-audit (pinned)
+        run: pip install pip-audit==2.10.1
+      - name: Audit pinned requirements
+        # 审计的是**声明**而不是环境：两份清单都已精确固定版本。
+        # `--strict` 让「有依赖解析不出来」也判失败，否则审计会静默跳过整棵子树。
+        run: |
+          pip-audit -r requirements.txt -r requirements-dev.txt --strict --progress-spinner off

@@ -1,4 +1,7 @@
-fastapi==0.115.2
+fastapi==0.166.0
 uvicorn[standard]==0.30.0
-pydantic==2.9.2
-tzdata>=2024.1
+pydantic==2.14.4
+tzdata==2026.6  # 2026-12-11 选版：本机 .venv 已装 2026.6 且 pip index 显示 LATEST=2026.6；纯 py3 wheel(Requires-Python>=2) 兼容 Python 3.11.2；时区数据更新需显式改这一行（勿回退为范围约束）
+# 显式锁定 starlette（fastapi 传递依赖）：修复 PYSEC-2026-1941 / 1942 / 1943 / 161 / 2280 / 2281 / 248 / 249 等 9 项 CVE
+# 升级前为 0.40.0（随 fastapi 0.115.2），须与 fastapi 成对升级
+starlette==1.10.0

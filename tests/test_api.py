@@ -1,13 +1,32 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from app import database
 from app.main import app
+
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+# Directives the site-wide policy must keep. Asserted as whole directives (not
+# substrings) so `script-src 'self'` cannot silently degrade to
+# `script-src 'self' 'unsafe-inline'` and still match.
+CSP_REQUIRED_DIRECTIVES = (
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+)
 
 
 class TaskApiTests(unittest.TestCase):
@@ -15,7 +34,18 @@ class TaskApiTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         database.DB_PATH = Path(self.temp_dir.name) / "api.db"
         database.init_db()
+        # Pin "local mode" regardless of what the developer's shell exports, so a
+        # stray TODO_API_TOKEN cannot turn every assertion below into a 401.
+        env = patch.dict(os.environ, {"TODO_API_TOKEN": ""})
+        env.start()
+        self.addCleanup(env.stop)
         self.client = TestClient(app)
+        # Anonymous pages stay readable (they are just HTML shells), then the
+        # shell hands out the double-submit nonce every /api/* call has to echo.
+        # The guard's own contract lives in tests/test_api_auth.py.
+        page = self.client.get("/")
+        self.assertEqual(page.status_code, 200, page.text)
+        self.client.headers["x-csrf-token"] = self.client.cookies["todo_csrf"]
 
     def tearDown(self) -> None:
         self.client.close()
@@ -44,7 +74,9 @@ class TaskApiTests(unittest.TestCase):
         self.assertEqual(task["end_at"], "2026-07-19T11:30:00+08:00")
 
         task_id = int(task["id"])
-        response = self.client.put(f"/api/tasks/{task_id}", json={"description": None, "end_at": None})
+        response = self.client.put(
+            f"/api/tasks/{task_id}", json={"description": None, "end_at": None}
+        )
         self.assertEqual(response.status_code, 200, response.text)
         updated = response.json()
         self.assertIsNone(updated["description"])
@@ -145,9 +177,103 @@ class TaskApiTests(unittest.TestCase):
         self.assertEqual(partial.status_code, 422)
 
         settings = self.client.get("/api/settings").json()
-        self.assertEqual(settings["webhook_url"], base["webhook_url"])
+        # 明文凭据不出服务端：响应里只有掩码 + 布尔状态，真值留在库里
+        self.assertEqual(
+            settings["webhook_url"], "https://open.feishu.cn/open-apis/bot/v2/hook/****"
+        )
+        self.assertTrue(settings["webhook_configured"])
+        self.assertEqual(database.get_settings()["webhook_url"], base["webhook_url"])
         self.assertEqual(settings["deadline_notice_minutes"], 45)
         self.assertEqual(settings["daily_reminder_time"], "08:30")
+
+    def test_settings_never_echo_the_webhook_token(self) -> None:
+        hook_id = "11112222-3333-4444-5555-666677778888"
+        hook = f"https://open.feishu.cn/open-apis/bot/v2/hook/{hook_id}"
+        body = {
+            "webhook_url": hook,
+            "deadline_notice_minutes": 30,
+            "daily_reminder_time": "09:00",
+        }
+        created = self.client.post("/api/settings", json=body)
+        self.assertEqual(created.status_code, 200, created.text)
+        fetched = self.client.get("/api/settings")
+        self.assertEqual(fetched.status_code, 200)
+        for response in (created, fetched):
+            with self.subTest(phase=response.request.method):
+                self.assertNotIn(hook_id, response.text)
+                self.assertNotIn(hook_id[:12], response.text)
+                payload = response.json()
+                self.assertTrue(payload["webhook_configured"])
+                self.assertTrue(payload["webhook_url"].endswith("/****8888"))
+                self.assertEqual(
+                    payload["webhook_url"],
+                    "https://open.feishu.cn/open-apis/bot/v2/hook/****8888",
+                )
+
+    def test_masked_webhook_is_treated_as_keep_existing(self) -> None:
+        hook_id = "11112222-3333-4444-5555-666677778888"
+        hook = f"https://open.feishu.cn/open-apis/bot/v2/hook/{hook_id}"
+        self.assertEqual(
+            self.client.post(
+                "/api/settings",
+                json={
+                    "webhook_url": hook,
+                    "deadline_notice_minutes": 30,
+                    "daily_reminder_time": "09:00",
+                },
+            ).status_code,
+            200,
+        )
+        masked = self.client.get("/api/settings").json()["webhook_url"]
+        saved = self.client.post(
+            "/api/settings",
+            json={
+                "webhook_url": masked,
+                "deadline_notice_minutes": 10,
+                "daily_reminder_time": "07:30",
+            },
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertNotIn(hook_id, saved.text)
+        # 掩码回传不得覆盖真值，也不得把掩码写进库
+        self.assertEqual(database.get_settings()["webhook_url"], hook)
+        self.assertEqual(saved.json()["deadline_notice_minutes"], 10)
+        self.assertEqual(saved.json()["daily_reminder_time"], "07:30")
+
+    def test_masked_webhook_without_stored_value_is_rejected(self) -> None:
+        response = self.client.post(
+            "/api/settings",
+            json={
+                "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/****",
+                "deadline_notice_minutes": 30,
+                "daily_reminder_time": "09:00",
+            },
+        )
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(database.get_settings()["webhook_url"], "")
+
+    def test_connectivity_test_resolves_the_masked_webhook(self) -> None:
+        hook_id = "11112222-3333-4444-5555-666677778888"
+        hook = f"https://open.feishu.cn/open-apis/bot/v2/hook/{hook_id}"
+        self.assertEqual(
+            self.client.post(
+                "/api/settings",
+                json={
+                    "webhook_url": hook,
+                    "deadline_notice_minutes": 30,
+                    "daily_reminder_time": "09:00",
+                },
+            ).status_code,
+            200,
+        )
+        masked = self.client.get("/api/settings").json()["webhook_url"]
+        with patch(
+            "app.main.reminder_service.send_test_message", return_value=(True, "测试消息已发送")
+        ) as send:
+            response = self.client.post("/api/settings/test", json={"webhook_url": masked})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn(hook_id, response.text)
+        send.assert_called_once_with(hook)
 
     def test_whitespace_only_title_is_rejected_for_direct_mutations(self) -> None:
         from fastapi import HTTPException
@@ -167,7 +293,9 @@ class TaskApiTests(unittest.TestCase):
 
         task = self._create_task()
         task_id = int(task["id"])
-        invalid_window = self.client.put(f"/api/tasks/{task_id}", json={"end_at": "2026-07-19T09:00"})
+        invalid_window = self.client.put(
+            f"/api/tasks/{task_id}", json={"end_at": "2026-07-19T09:00"}
+        )
         self.assertEqual(invalid_window.status_code, 400)
 
         invalid_settings = self.client.post(
@@ -187,7 +315,9 @@ class TaskApiTests(unittest.TestCase):
         self.assertEqual(non_padded_time.status_code, 422)
 
     def test_missing_tasks_return_not_found(self) -> None:
-        self.assertEqual(self.client.put("/api/tasks/999", json={"title": "missing"}).status_code, 404)
+        self.assertEqual(
+            self.client.put("/api/tasks/999", json={"title": "missing"}).status_code, 404
+        )
         self.assertEqual(self.client.delete("/api/tasks/999").status_code, 404)
 
     def test_cross_origin_requests_are_not_authorized(self) -> None:
@@ -207,6 +337,77 @@ class TaskApiTests(unittest.TestCase):
         self.assertEqual(response.headers.get("x-content-type-options"), "nosniff")
         self.assertEqual(response.headers.get("x-frame-options"), "DENY")
         self.assertEqual(response.headers.get("referrer-policy"), "no-referrer")
+
+    def test_all_responses_disable_caching(self) -> None:
+        # no-store 已从 /api/* 扩面到全部响应：静态资源、HTML 页以及错误页
+        # 都可能带出任务文本或 webhook 状态，一律不允许缓存。
+        for path in (
+            "/",
+            "/tasks",
+            "/api/tasks",
+            "/api/settings",
+            "/static/app.js",
+            "/static/styles.css",
+            "/missing-page-404",
+        ):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertIn(response.status_code, (200, 404), response.text)
+                values = response.headers.get_list("cache-control")
+                self.assertEqual(values, ["no-store"], f"{path} 的 cache-control={values}")
+
+    def test_all_responses_send_strict_csp(self) -> None:
+        for path in ("/", "/tasks", "/api/tasks", "/static/app.js", "/static/styles.css"):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200, response.text)
+                csp = response.headers.get("content-security-policy")
+                self.assertIsNotNone(csp, f"{path} 缺少 content-security-policy")
+                assert csp is not None  # 只为类型收窄，unittest 断言已覆盖
+                directives = [part.strip() for part in csp.split(";")]
+                for required in CSP_REQUIRED_DIRECTIVES:
+                    self.assertIn(required, directives)
+                # 严格性回归护栏：不允许悄悄放宽
+                self.assertNotIn("unsafe-inline", csp)
+                self.assertNotIn("unsafe-eval", csp)
+                self.assertNotIn("*", csp)
+
+    def test_frame_ancestors_stays_in_sync_with_x_frame_options(self) -> None:
+        csp = self.client.get("/").headers.get("content-security-policy", "")
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertEqual(self.client.get("/").headers.get("x-frame-options"), "DENY")
+
+    def test_api_docs_and_openapi_schema_are_not_served(self) -> None:
+        # 行为变更：/docs、/redoc 会拉 CDN 与内联脚本，与严格 CSP 冲突；
+        # /openapi.json 虽为纯 JSON（不涉及 CSP），但匿名可读会把全部路由与
+        # 请求/响应模型（含 /api/settings、/api/settings/test）交给未授权方，
+        # 等于免费侦察。三者一律不对外提供。
+        self.assertIsNone(app.docs_url)
+        self.assertIsNone(app.redoc_url)
+        self.assertIsNone(app.openapi_url)
+        self.assertEqual(self.client.get("/docs").status_code, 404)
+        self.assertEqual(self.client.get("/redoc").status_code, 404)
+        schema = self.client.get("/openapi.json")
+        self.assertEqual(schema.status_code, 404, schema.text)
+        # 契约仍可在离屏（本地会话）生成，供发布期客户端生成使用。
+        self.assertEqual(app.openapi()["info"]["version"], "0.4.0")
+
+    def test_static_assets_stay_compatible_with_the_csp(self) -> None:
+        """CSP 的前提必须由测试锁死，不能只靠一次人工 grep。"""
+        for page in sorted(STATIC_DIR.glob("*.html")):
+            text = page.read_text(encoding="utf-8")
+            with self.subTest(file=page.name):
+                self.assertNotRegex(text, r"<script(?![^>]*\bsrc=)[^>]*>")  # 无内联脚本
+                self.assertNotRegex(text, r"\son[a-z]+\s*=")  # 无内联事件处理器
+                self.assertNotRegex(text, r"<style[\s>]")  # 无内联样式块
+                self.assertNotIn('style="', text)  # 无内联样式属性
+                self.assertNotRegex(text, r'(?:src|href)="https?://')  # 无第三方资源
+        for script in sorted(STATIC_DIR.glob("*.js")):
+            text = script.read_text(encoding="utf-8")
+            with self.subTest(file=script.name):
+                self.assertNotIn("eval(", text)
+                self.assertNotIn("new Function(", text)
+                self.assertNotIn(".style.", text)
 
     def test_webhook_policy_rejects_http_and_unapproved_hosts(self) -> None:
         base = {"deadline_notice_minutes": 30, "daily_reminder_time": "09:00"}

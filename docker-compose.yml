@@ -6,6 +6,12 @@ services:
     container_name: todo-reminder
     environment:
       - TZ=Asia/Shanghai
+      # 端口只映射到宿主机回环，配合下面这行才安全：
+      # TODO_API_TOKEN 有值 => /api/* 需要令牌；留空 => 本地模式（仅同源 CSRF）。
+      # 取值来自同目录 .env 或宿主环境变量（见 .env.example），绝不要写死在这里。
+      - TODO_API_TOKEN=${TODO_API_TOKEN:-}
+      - TODO_FEISHU_WEBHOOK_SECRET=${TODO_FEISHU_WEBHOOK_SECRET:-}
+      - TODO_ALLOWED_WEBHOOK_HOSTS=${TODO_ALLOWED_WEBHOOK_HOSTS:-}
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

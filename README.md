@@ -42,7 +42,7 @@
 | --- | --- | --- |
 | 任务管理 | `http://127.0.0.1:8000/` | 新建任务、编辑任务、配置提醒 |
 | 时间线 | `http://127.0.0.1:8000/tasks` | 按开始时间查看全部任务 |
-| API 文档 | `http://127.0.0.1:8000/docs` | 查看接口说明，可选 |
+| 接口文档 | 不对外暴露 | `/docs`、`/redoc`、`/openapi.json` 一律 404；接口契约见 `app/models.py` 类型标注与 `tests/test_api.py` |
 
 ## 部署前准备
 
@@ -518,15 +518,30 @@ http://192.168.1.10:8000
 
 ### 环境变量
 
+一键复制的模板：[`.env.example`](.env.example)（复制成 `.env`；`.env` 已在 `.gitignore` 里）。Docker Compose 会自动读取同目录 `.env` 做变量替换，直接跑 Python 则需要 `export` —— 本项目不依赖 `python-dotenv`，不会自动加载文件。
+
 | 变量 | 说明 | 默认值 |
 | --- | --- | --- |
+| `TODO_API_TOKEN` | 接口访问令牌。留空＝本地模式（只校验同源 CSRF），有值＝令牌模式（`/api/*` 必须带 `Authorization: Bearer` 或 `X-API-Token`） | 空（本地模式） |
 | `TODO_DB_PATH` | 自定义 SQLite 文件路径（相对路径按项目根目录解析） | `app/data/reminder.db` |
 | `TODO_SQLITE_TIMEOUT_SECONDS` | SQLite 连接超时（秒） | `30` |
 | `TODO_SQLITE_BUSY_TIMEOUT_MS` | SQLite 忙等待时间（毫秒） | `30000` |
 | `TODO_WEBHOOK_TIMEOUT_SECONDS` | 飞书 Webhook 请求超时（秒） | `5` |
 | `TODO_NOTIFICATION_CLAIM_TTL_SECONDS` | 提醒认领有效期（秒），不会短于 Webhook 超时 + 5 秒 | `90` |
+| `TODO_STALE_REMINDER_WINDOW_SECONDS` | 错过时间窗超过此时长的提醒不再补推（秒，最小 `1`），避免停机后集中轰炸 | `3600` |
+| `TODO_FEISHU_WEBHOOK_SECRET` | 飞书自定义机器人「签名校验」密钥；配置后每条推送自动带 `timestamp` + `sign` | 空（不签名） |
 | `TODO_ALLOWED_WEBHOOK_HOSTS` | 额外允许的 HTTPS Webhook 域名，逗号分隔 | 空 |
+| `TODO_ALLOW_PRIVATE_WEBHOOK_HOSTS` | 设为 `1`/`true` 允许 Webhook 指向内网、环回或保留 IP（默认直接拒绝并报错） | 关闭 |
 | `TODO_ALLOW_INSECURE_WEBHOOK_HTTP` | 设为 `1`/`true` 允许 HTTP Webhook，仅限可信网络 | 关闭 |
+| `TODO_WEBHOOK_RETRY_BASE_SECONDS` | 单条推送失败后首次重试的等待秒数，是后续退避的基数；`0` 表示失败后不等待直接重试 | `5` |
+| `TODO_WEBHOOK_RETRY_FACTOR` | 重试等待的指数退避倍数，最小 `1`；`1` 表示固定间隔重试 | `2` |
+| `TODO_WEBHOOK_RETRY_MAX_DELAY_SECONDS` | 单次重试等待的上限（秒），退避再涨也不会超过它 | `60` |
+| `TODO_WEBHOOK_RETRY_MAX_ATTEMPTS` | 单条推送最多尝试次数（含首次），还会按认领有效期自动收紧 | `5` |
+| `TODO_WEBHOOK_RETRY_BUDGET_SECONDS` | 单条推送用于重试等待的总预算（秒），累计将超预算时停止重试；还会按认领有效期自动收紧 | `60` |
+| `TODO_WEBHOOK_FAILURE_THRESHOLD` | 连续多少条推送彻底失败后触发熔断 | `3` |
+| `TODO_WEBHOOK_QUIET_WINDOW_SECONDS` | 熔断后的静默时长（秒），期间推送降级为本地日志、不再打飞书；`0` 表示不静默 | `900` |
+
+> 重试与熔断变量都会被认领有效期（`TODO_NOTIFICATION_CLAIM_TTL_SECONDS`，默认 90 秒）进一步收紧：默认配置下单条推送的重试等待序列是 `5s → 10s → 20s → 40s`，最多 5 次尝试，总等待不超过 60 秒，因此绝不会超时到下一轮轮询而重复推送。取值非法（非数字、`NaN`、低于下限）时自动回退到默认值。
 
 **Windows PowerShell 临时设置示例**
 
@@ -742,15 +757,52 @@ python -m compileall -q app tests
 | `POST` | `/api/settings` | 保存提醒设置 |
 | `POST` | `/api/settings/test` | 发送 Webhook 测试消息 |
 
-完整的请求/响应结构可在 `/docs` 中查看。
+接口文档不对外暴露：`app/main.py:136-138` 把 `docs_url`、`redoc_url`、`openapi_url` 全部设为
+`None`，所以 `/docs`、`/redoc`、`/openapi.json` 三个地址都返回 404（由
+`tests/test_api.py:255` 锁死）。`/docs`、`/redoc` 会加载 CDN 资源并注入内联脚本，与本站严格的
+`Content-Security-Policy` 不可共存；`/openapi.json` 虽是纯 JSON，但匿名可读会把完整路由图与
+请求/响应模型交给未授权方（详见 `CHANGELOG.md`「变更」一节）。
+
+查接口请直接读 `app/models.py` 的 Pydantic 类型标注与 `tests/test_api.py` 的用例。
+需要机器可读的 OpenAPI 契约时，在本地 Python 会话里导出，不经 HTTP 暴露：
+
+```bash
+.venv/bin/python -c "import json; from app.main import app; print(json.dumps(app.openapi(), ensure_ascii=False, indent=2))" > openapi.local.json
+```
 
 ## 安全建议
 
-- 项目默认没有内置登录鉴权，适合个人或内网使用；默认只监听本机 `127.0.0.1`。
-- 若要在局域网共享，请只在可信网络中使用；若要暴露到公网，必须放在带身份认证、TLS 和访问控制的反向代理之后。
+- 接口鉴权由环境变量 `TODO_API_TOKEN` 决定：**留空 = 本地模式**，页面要求一次同源 CSRF 双提交即可读写，适合个人或内网；**设了值 = 令牌模式**，全部 `/api/*` 都要 `Authorization: Bearer <token>` 或 `X-API-Token: <token>`，浏览器端令牌只存 `sessionStorage`。两种模式都拒绝跨站请求。默认只监听本机 `127.0.0.1`。
+- 要在局域网或公网共享，先按 [`.env.example`](.env.example) 设置高强度 `TODO_API_TOKEN`（`python -c "import secrets;print(secrets.token_urlsafe(32))"`），再放在带 TLS 和访问控制的反向代理之后；未设令牌就监听非回环地址，等于把设置页里的飞书 Webhook URL 公开出去。
 - 飞书 Webhook 属于敏感凭据，请避免写入代码仓库、日志或公开截图。
 - API 响应已设置 `Cache-Control: no-store`，减少浏览器或代理缓存敏感设置的风险。
 - 页面响应附带 `X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy` 等安全头。
+
+## 参与贡献
+
+**提 Issue**
+
+用 [Bug 反馈](.github/ISSUE_TEMPLATE/bug_report.yml) 或 [功能建议](.github/ISSUE_TEMPLATE/feature_request.yml) 模板，写清版本（见 [`CHANGELOG.md`](CHANGELOG.md) 顶部）、复现步骤、期望结果与实际结果。贴日志或截图前请删掉飞书机器人 Webhook 地址（URL 里的 token 等同于口令）、第三方 API Key、`*.db` 数据库文件以及真实待办内容。
+
+**提 PR**
+
+先开 Issue 说清动机，再从 `main` 切 `fix/…`、`feat/…` 分支；PR 描述按 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) 填写，命令输出贴原文，不写「已测试」。
+
+**代码风格与测试**
+
+沿用现有分层（`app/main.py` 应用与路由、`app/` 下的数据库与推送模块、`tests/` 下按模块一一对应），Python 3.11；注释、日志与用户可见文案用中文。ruff 规则集钉在 [`pyproject.toml`](pyproject.toml)，只允许在该文件里显式放开规则，不要在代码里堆 `noqa` 绕过。提交前跑：
+
+```bash
+python -m compileall -q app tests
+python -m ruff check .
+python -m unittest discover -s tests -v
+```
+
+当前快照实测 `ruff check .` 输出 `All checks passed!`，测试输出 `Ran 105 tests ... OK`。
+
+**行为准则**
+
+参与 issue、PR、评审与讨论即视为同意遵守 [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)。行为准则事件不要写成公开细节，请按该文件的报告入口提交；安全问题不要开公开 issue，请按 [`SECURITY.md`](SECURITY.md) 私密上报。
 
 ## 技术栈
 

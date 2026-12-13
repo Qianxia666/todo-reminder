@@ -4,12 +4,13 @@ import math
 import os
 import sqlite3
 import uuid
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
+from typing import Any, Literal
 
-from .timezone import now_in_beijing
+from .timezone import ensure_beijing, now_in_beijing
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -54,7 +55,7 @@ SQLITE_BUSY_TIMEOUT_MS = _env_int("TODO_SQLITE_BUSY_TIMEOUT_MS", 30000, minimum=
 NotificationType = Literal["start", "end", "daily"]
 SCHEMA_VERSION = 2
 
-TaskMutation = Callable[[Mapping[str, Any]], Tuple[Dict[str, Any], Sequence[NotificationType]]]
+TaskMutation = Callable[[Mapping[str, Any]], tuple[dict[str, Any], Sequence[NotificationType]]]
 
 _TASK_UPDATE_COLUMNS = frozenset(
     {
@@ -70,6 +71,14 @@ _TASK_UPDATE_COLUMNS = frozenset(
         "last_daily_notified",
     }
 )
+
+# 「提醒已过期，标记为已处理」所涉及的列：(状态列, 判定未改期的日程列)。
+# 只覆盖受日程约束的 start / end；daily 的发送本来就以任务截止时间为上界，
+# 不存在任意晚发的窗口，因此这里刻意没有 daily 条目。
+_STALE_FLAG_COLUMNS: dict[str, tuple[str, str]] = {
+    "start": ("start_notified", "start_at"),
+    "end": ("end_notified", "end_at"),
+}
 
 
 def _connect() -> sqlite3.Connection:
@@ -164,7 +173,7 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
-def _row_to_task(row: sqlite3.Row) -> Dict[str, Any]:
+def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "title": row["title"],
@@ -182,18 +191,20 @@ def _row_to_task(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
-def _fetch_task(conn: sqlite3.Connection, task_id: int) -> Optional[Dict[str, Any]]:
+def _fetch_task(conn: sqlite3.Connection, task_id: int) -> dict[str, Any] | None:
     row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     return _row_to_task(row) if row else None
 
 
-def list_tasks() -> List[Dict[str, Any]]:
+def list_tasks() -> list[dict[str, Any]]:
     with closing(_connect()) as conn:
-        rows = conn.execute("SELECT * FROM tasks ORDER BY start_at, COALESCE(end_at, start_at), id").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM tasks ORDER BY start_at, COALESCE(end_at, start_at), id"
+        ).fetchall()
     return [_row_to_task(row) for row in rows]
 
 
-def list_tasks_for_reminders() -> List[Dict[str, Any]]:
+def list_tasks_for_reminders() -> list[dict[str, Any]]:
     """Return only tasks that may still produce reminders."""
     # Task inputs are minute-precision. Keep a task eligible through the whole
     # configured end minute so a polling worker cannot miss a 17:00 reminder
@@ -214,12 +225,55 @@ def list_tasks_for_reminders() -> List[Dict[str, Any]]:
     return [_row_to_task(row) for row in rows]
 
 
-def get_task(task_id: int) -> Optional[Dict[str, Any]]:
+def expire_stale_notifications(window_seconds: int, *, now: datetime | None = None) -> int:
+    """Retire reminders that fell further behind than ``window_seconds``.
+
+    A worker that was down (or a task created long ago) must not dump every
+    missed reminder on the user once it wakes up: for ``start`` / ``end`` the
+    schedule moment is a hard bound, so anything already older than
+    ``now - window_seconds`` is flagged as handled instead of pushed.
+
+    ``daily`` intentionally has no entry in ``_STALE_FLAG_COLUMNS``: its send
+    is already bounded by the task deadline, so there is no late-delivery
+    window to close.
+
+    Returns the number of notification flags newly set to "handled".
+    """
+    window_seconds = max(1, int(window_seconds))
+    reference = ensure_beijing(now) if now is not None else now_in_beijing()
+    cutoff_iso = (reference - timedelta(seconds=window_seconds)).isoformat()
+    reference_iso = reference.isoformat()
+    retired = 0
+    with closing(_connect()) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for notified_column, schedule_column in _STALE_FLAG_COLUMNS.values():
+                # 两个列名都来自上方 _STALE_FLAG_COLUMNS 常量白名单，值走 ? 绑定，
+                # 因此这条 f-string 不含任何外部文本，不构成注入面。
+                cursor = conn.execute(
+                    f"""
+                    UPDATE tasks
+                    SET {notified_column} = 1, updated_at = ?
+                    WHERE {notified_column} = 0
+                      AND {schedule_column} IS NOT NULL
+                      AND {schedule_column} < ?
+                    """,  # noqa: S608
+                    (reference_iso, cutoff_iso),
+                )
+                retired += cursor.rowcount
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return retired
+
+
+def get_task(task_id: int) -> dict[str, Any] | None:
     with closing(_connect()) as conn:
         return _fetch_task(conn, task_id)
 
 
-def create_task(data: Dict[str, Any]) -> Dict[str, Any]:
+def create_task(data: dict[str, Any]) -> dict[str, Any]:
     unknown_columns = set(data) - _TASK_UPDATE_COLUMNS
     if unknown_columns:
         raise ValueError(f"Unsupported task fields: {', '.join(sorted(unknown_columns))}")
@@ -237,8 +291,12 @@ def create_task(data: Dict[str, Any]) -> Dict[str, Any]:
     columns = ", ".join(payload.keys())
     placeholders = ", ".join(["?"] * len(payload))
     values = list(payload.values())
+    # 列名只可能来自 _TASK_UPDATE_COLUMNS 白名单（见上方 unknown_columns 校验）
+    # 与本函数的字面量字段；SQLite 不允许把列名做成绑定参数，值则一律走 ?
+    # 占位符。所以这条 f-string 里不含任何外部文本，不构成注入面。
+    insert_sql = f"INSERT INTO tasks ({columns}) VALUES ({placeholders})"  # noqa: S608
     with closing(_connect()) as conn:
-        cursor = conn.execute(f"INSERT INTO tasks ({columns}) VALUES ({placeholders})", values)
+        cursor = conn.execute(insert_sql, values)
         task_id = cursor.lastrowid
         conn.commit()
         created = _fetch_task(conn, task_id)
@@ -247,7 +305,7 @@ def create_task(data: Dict[str, Any]) -> Dict[str, Any]:
     return created
 
 
-def mutate_task(task_id: int, mutation: TaskMutation) -> Optional[Dict[str, Any]]:
+def mutate_task(task_id: int, mutation: TaskMutation) -> dict[str, Any] | None:
     """Read, derive and write a task under one SQLite write transaction.
 
     This is used by partial API updates so concurrent requests cannot merge
@@ -268,9 +326,12 @@ def mutate_task(task_id: int, mutation: TaskMutation) -> Optional[Dict[str, Any]
 
             payload = data.copy()
             payload["updated_at"] = now_in_beijing().isoformat()
+            # assignments 的键已被上面的 unknown_columns 校验限制在
+            # _TASK_UPDATE_COLUMNS 白名单内，值走 ? 绑定，无外部文本插值。
             assignments = ", ".join(f"{key} = ?" for key in payload)
             values = [*payload.values(), task_id]
-            conn.execute(f"UPDATE tasks SET {assignments} WHERE id = ?", values)
+            update_sql = f"UPDATE tasks SET {assignments} WHERE id = ?"  # noqa: S608
+            conn.execute(update_sql, values)
             _clear_notification_claims(conn, task_id, clear_claim_types)
             updated = _fetch_task(conn, task_id)
             conn.commit()
@@ -282,18 +343,20 @@ def mutate_task(task_id: int, mutation: TaskMutation) -> Optional[Dict[str, Any]
 
 def update_task(
     task_id: int,
-    data: Dict[str, Any],
+    data: dict[str, Any],
     *,
     clear_claim_types: Sequence[NotificationType] = (),
-) -> Optional[Dict[str, Any]]:
+) -> dict[str, Any] | None:
     unknown_columns = set(data) - _TASK_UPDATE_COLUMNS
     if unknown_columns:
         raise ValueError(f"Unsupported task fields: {', '.join(sorted(unknown_columns))}")
 
     payload = data.copy()
     payload["updated_at"] = now_in_beijing().isoformat()
-    assignments = ", ".join(f"{key} = ?" for key in payload.keys())
-    values = list(payload.values()) + [task_id]
+    # 同上：键已通过 unknown_columns 校验限制在白名单内，值走 ? 绑定。
+    assignments = ", ".join(f"{key} = ?" for key in payload)
+    values = [*payload.values(), task_id]
+    update_sql = f"UPDATE tasks SET {assignments} WHERE id = ?"  # noqa: S608
     with closing(_connect()) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -301,7 +364,7 @@ def update_task(
             if not existing:
                 conn.commit()
                 return None
-            conn.execute(f"UPDATE tasks SET {assignments} WHERE id = ?", values)
+            conn.execute(update_sql, values)
             _clear_notification_claims(conn, task_id, clear_claim_types)
             updated = _fetch_task(conn, task_id)
             conn.commit()
@@ -331,10 +394,12 @@ def _clear_notification_claims(
 ) -> None:
     if not notification_types:
         return
-    placeholders = ", ".join("?" for _ in notification_types)
-    conn.execute(
-        f"DELETE FROM reminder_claims WHERE task_id = ? AND notification_type IN ({placeholders})",
-        (task_id, *notification_types),
+    # 这里刻意不用 `IN (...)` 拼占位符：notification_types 是固定三值
+    # （start/end/daily）的 Literal，逐条参数化 DELETE 让 SQL 成为纯字面量，
+    # 既无拼接、也不需要 noqa 掩盖（最多 3 条语句，开销可忽略）。
+    conn.executemany(
+        "DELETE FROM reminder_claims WHERE task_id = ? AND notification_type = ?",
+        [(task_id, notification_type) for notification_type in notification_types],
     )
 
 
@@ -346,7 +411,7 @@ def clear_notification_claims(task_id: int, notification_types: Sequence[Notific
         conn.commit()
 
 
-def daily_notification_key(task: Dict[str, Any], daily_date: str) -> str:
+def daily_notification_key(task: dict[str, Any], daily_date: str) -> str:
     """Build a daily claim key tied to the schedule snapshot being processed."""
     return "|".join(
         (
@@ -397,7 +462,11 @@ def _notification_is_pending(
     if notification_type == "start":
         return not row["start_notified"] and row["start_at"] == notification_key
     if notification_type == "end":
-        return not row["end_notified"] and row["end_at"] is not None and row["end_at"] == notification_key
+        return (
+            not row["end_notified"]
+            and row["end_at"] is not None
+            and row["end_at"] == notification_key
+        )
     if notification_type == "daily":
         return _daily_notification_is_pending(row, notification_key)
     raise ValueError(f"Unsupported notification type: {notification_type}")
@@ -408,7 +477,7 @@ def claim_notification_with_token(
     notification_type: NotificationType,
     notification_key: str,
     ttl_seconds: int,
-) -> Optional[str]:
+) -> str | None:
     """Atomically claim a current reminder slot and return its owner token."""
     ttl_seconds = max(1, int(ttl_seconds))
     now = now_in_beijing()
@@ -461,16 +530,21 @@ def claim_notification_with_token(
             raise
 
 
-def claim_notification(task_id: int, notification_type: NotificationType, notification_key: str, ttl_seconds: int) -> bool:
+def claim_notification(
+    task_id: int, notification_type: NotificationType, notification_key: str, ttl_seconds: int
+) -> bool:
     """Backward-compatible boolean wrapper around tokenized reminder claims."""
-    return claim_notification_with_token(task_id, notification_type, notification_key, ttl_seconds) is not None
+    return (
+        claim_notification_with_token(task_id, notification_type, notification_key, ttl_seconds)
+        is not None
+    )
 
 
 def release_notification_claim(
     task_id: int,
     notification_type: NotificationType,
     notification_key: str,
-    claim_token: Optional[str] = None,
+    claim_token: str | None = None,
 ) -> None:
     with closing(_connect()) as conn:
         if claim_token:
@@ -495,8 +569,8 @@ def complete_notification(
     notification_type: NotificationType,
     notification_key: str,
     *,
-    daily_date: Optional[str] = None,
-    claim_token: Optional[str] = None,
+    daily_date: str | None = None,
+    claim_token: str | None = None,
 ) -> bool:
     """Persist a successful send and clear its temporary claim atomically."""
     now_iso = now_in_beijing().isoformat()
@@ -557,7 +631,7 @@ def complete_notification(
             raise
 
 
-def get_settings() -> Dict[str, Any]:
+def get_settings() -> dict[str, Any]:
     with closing(_connect()) as conn:
         row = conn.execute("SELECT * FROM settings WHERE id = 1").fetchone()
         if not row:
@@ -579,7 +653,9 @@ def get_settings() -> Dict[str, Any]:
     }
 
 
-def update_settings(webhook_url: str, deadline_notice_minutes: int, daily_reminder_time: str) -> Dict[str, Any]:
+def update_settings(
+    webhook_url: str, deadline_notice_minutes: int, daily_reminder_time: str
+) -> dict[str, Any]:
     with closing(_connect()) as conn:
         conn.execute(
             """

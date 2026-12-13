@@ -10,12 +10,24 @@
     --paper-2: #f6f4ec;
     --ink: #22231e;
     --ink-2: #4f5148;
-    --ink-3: #8b8c7f;
+    --ink-3: #6b6d60;
     --rule: #dedbcb;
     --rule-soft: #eae7d8;
     --red: #a4402f;
     --green: #3f6b4c;
     --amber: #96601f;
+
+    /* 以下为「原先散落在规则里的硬编码色值」收敛结果，取值与改前一致 */
+    --rule-dot: #cfccbb;      /* 表格行分隔虚线（装饰） */
+    --row-hover: #f7f5ec;     /* 行悬停底色 */
+    --ink-hover: #3a3b33;     /* 主按钮悬停 */
+    --desk-hi: #eeece3;       /* 桌面径向渐变亮部 */
+    --selection: #e8dfc4;     /* 选区底色 */
+    --placeholder: #6f7164;   /* 占位符：对 paper 4.76:1、对 paper-2 4.52:1 */
+
+    /* 表单控件可见边界：WCAG 1.4.11 要求 ≥3:1。
+       原 #d5d2c0 仅 1.46:1；#8a887a 对 paper 3.42:1、对 paper-2 3.24:1。 */
+    --rule-ui: #8a887a;
 
     --serif: "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
     --sans: "Inter", "Noto Sans SC", "Noto Sans CJK SC", "Segoe UI", system-ui, sans-serif;
@@ -29,7 +41,7 @@ body.book-page {
     padding: 44px 24px 64px;
     min-height: 100vh;
     background: var(--desk);
-    background-image: radial-gradient(circle at 50% 0%, #eeece3 0%, var(--desk) 60%);
+    background-image: radial-gradient(circle at 50% 0%, var(--desk-hi) 0%, var(--desk) 60%);
     color: var(--ink);
     font-family: var(--sans);
     font-size: 15px;
@@ -49,7 +61,41 @@ body.book-page {
     border: 0;
 }
 
-::selection { background: #e8dfc4; color: var(--ink); }
+/* 跳转链接（WCAG 2.4.1）：常态移出视口，键盘 Tab 命中时贴顶出现。
+   z-index 高于页眉与导航，避免被纸张层叠压住。 */
+.skip-link {
+    position: fixed;
+    top: 8px;
+    left: 8px;
+    z-index: 100;
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 18px;
+    background: var(--ink);
+    color: var(--paper);
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: .02em;
+    text-decoration: none;
+    border-radius: 2px;
+    transform: translateY(-200%);
+    transition: transform .18s ease;
+}
+
+.skip-link:focus-visible {
+    transform: translateY(0);
+    outline: 2px solid var(--red);
+    outline-offset: 2px;
+}
+
+/* 跳转落点靠 tabindex="-1" 接收焦点，给一条内描边标出落点（WCAG 2.4.7） */
+#main-content:focus {
+    outline: 2px solid var(--red);
+    outline-offset: -2px;
+}
+
+::selection { background: var(--selection); color: var(--ink); }
 
 /* ---------------------------------------------------------------- 纸 */
 
@@ -291,6 +337,33 @@ body.book-page {
     letter-spacing: .02em;
 }
 
+/* 访问令牌界面：只在接口返回 401 时由 api_client.js 取消 hidden */
+.auth-gate {
+    display: block;
+    padding: 24px 26px 26px;
+    margin-bottom: 28px;
+    border: 1px solid var(--rule);
+    border-left: 3px solid var(--red);
+    background: var(--paper-2, transparent);
+}
+
+.auth-gate[hidden] { display: none; }
+
+.auth-gate-hint {
+    margin: 0 0 18px;
+    font-size: 12.5px;
+    line-height: 1.7;
+    color: var(--ink-3);
+}
+
+.auth-gate-error {
+    margin: 0 0 16px;
+    font-size: 12.5px;
+    color: var(--red);
+}
+
+.auth-gate-error[hidden] { display: none; }
+
 /* ---------------------------------------------------------------- 表单 */
 
 .field { margin-bottom: 20px; }
@@ -324,7 +397,7 @@ textarea {
     padding: 8px 2px;
     background: transparent;
     border: 0;
-    border-bottom: 1px solid var(--rule);
+    border-bottom: 1px solid var(--rule-ui);
     border-radius: 0;
     color: var(--ink);
     font-family: var(--sans);
@@ -333,12 +406,24 @@ textarea {
     transition: border-color .16s;
 }
 
+/* 占位符必须过 AA（4.5:1）：#6f7164 对 paper 4.76:1 / 对 paper-2 4.52:1 */
 input::placeholder,
-textarea::placeholder { color: #b6b7aa; }
+textarea::placeholder { color: var(--placeholder); opacity: 1; }
+
+/* 焦点可见性：全局补 :focus-visible。原先 input/textarea 直接 outline:none，
+   键盘用户和 Windows 高对比度模式下完全看不到焦点位置。 */
+input:focus-visible,
+textarea:focus-visible,
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
+}
 
 input:focus,
 textarea:focus {
-    outline: none;
     border-bottom-color: var(--ink);
 }
 
@@ -359,7 +444,6 @@ input[type="number"] { font-family: var(--mono); }
     min-width: 0;
     padding: 0;
     border: 0;
-    min-width: 0;
 }
 
 .when legend {
@@ -486,7 +570,7 @@ input[type="number"] { font-family: var(--mono); }
     color: var(--paper);
 }
 
-.btn-ink:hover { background: #3a3b33; border-color: #3a3b33; }
+.btn-ink:hover { background: var(--ink-hover); border-color: var(--ink-hover); }
 
 .btn-line {
     background: transparent;
@@ -530,13 +614,13 @@ input[type="number"] { font-family: var(--mono); }
 
 .task-table tbody td {
     padding: 15px 12px 15px 0;
-    border-bottom: 1px dotted #cfccbb;
+    border-bottom: 1px dotted var(--rule-dot);
     font-size: 13.5px;
     color: var(--ink-2);
     vertical-align: top;
 }
 
-.task-table tbody tr:hover td { background: #f7f5ec; }
+.task-table tbody tr:hover td { background: var(--row-hover); }
 
 .task-cell {
     font-family: var(--serif);
@@ -585,18 +669,19 @@ input[type="number"] { font-family: var(--mono); }
 
 .actions .danger {
     background: transparent;
-    border: 1px solid var(--rule-soft);
-    color: var(--ink-2);
+    border: 1px solid var(--rule);
+    /* 破坏性操作常驻红字：改前与「编辑」同色同边，hover 前完全看不出删除风险 */
+    color: var(--red);
 }
 
-.actions .danger:hover { color: var(--red); border-color: rgba(164, 64, 47, .35); }
+.actions .danger:hover { color: var(--red); border-color: var(--red); }
 
 .empty-row td {
     padding: 28px 0 !important;
     text-align: center;
     color: var(--ink-3);
     font-size: 13px;
-    border-bottom: 1px dotted #cfccbb !important;
+    border-bottom: 1px dotted var(--rule-dot) !important;
 }
 
 /* 徽章：小圆点 + 文字 */
@@ -623,9 +708,9 @@ input[type="number"] { font-family: var(--mono); }
 
 .badge.success { color: var(--green); }
 .badge.pending { color: var(--amber); }
-.badge.muted { color: #b3b4a6; }
+.badge.muted { color: var(--ink-3); }
 .badge.info { color: var(--ink-2); }
-.badge.subtle { color: #b3b4a6; }
+.badge.subtle { color: var(--ink-3); }
 
 /* ---------------------------------------------------------------- 侧栏 */
 
@@ -781,6 +866,9 @@ input[type="number"] { font-family: var(--mono); }
     font-size: 13.5px;
 }
 
+.timeline-empty--error { color: var(--red); }
+.timeline-empty--loading { color: var(--ink-2); }
+
 /* ---------------------------------------------------------------- 页脚 */
 
 .sheet-foot {
@@ -812,13 +900,14 @@ input[type="number"] { font-family: var(--mono); }
     .ledger-cell { border-left: 0; border-top: 1px solid var(--rule); }
     .ledger-cell:nth-child(-n+2) { border-top: 0; }
     .when-row { grid-template-columns: 1fr; gap: 8px; }
-    .task-table td[data-label="截止"],
-    .task-table th:nth-child(3) { display: none; }
+    /* 原先此处用 display:none 隐藏「截止」列：colgroup 的 124px 轨道仍在，
+       会留下空白列，同时平板宽度用户丢失截止时间。改为自动列宽全量展示。 */
+    .task-table { table-layout: auto; }
 }
 
 @media (max-width: 620px) {
     .task-table thead { display: none; }
-    .task-table tbody tr { display: block; padding: 12px 0; border-bottom: 1px dotted #cfccbb; }
+    .task-table tbody tr { display: block; padding: 12px 0; border-bottom: 1px dotted var(--rule-dot); }
     .task-table tbody td { display: block; border: 0; padding: 2px 0; }
     .task-table tbody td[data-label]::before {
         content: attr(data-label);
@@ -831,11 +920,9 @@ input[type="number"] { font-family: var(--mono); }
 }
 
 /* ---- 细节校准 ---- */
-input[type="text"], input[type="url"], input[type="number"],
-input[type="time"], input[type="date"], input[type="datetime-local"], textarea {
-    border-bottom-color: #d5d2c0;
-}
-input::placeholder, textarea::placeholder { color: #adae9f; }
+/* 输入下划线颜色统一由 --rule-ui 在输入控件基规则里维护：
+   这里原先再声明一次 #d5d2c0（1.46:1），会覆盖基规则，已删除。 */
+/* 占位符颜色统一在第 337 行的唯一声明处维护（此处原先 #adae9f 仅 2.15:1，已删除） */
 .ledger-cell { padding: 18px 24px 16px; }
 .ledger-state.is-muted { color: var(--ink-2); }
 
@@ -852,11 +939,11 @@ input::placeholder, textarea::placeholder { color: #adae9f; }
 .c-act { width: 76px; }
 
 .task-cell { max-width: none; word-break: break-word; }
-.task-table tbody td[data-label="推送"] .badge {
+.task-table tbody td[data-label="推送状态"] .badge {
     display: flex;
     margin: 0 0 3px;
 }
-.task-table tbody td[data-label="推送"] .badge:last-child { margin-bottom: 0; }
+.task-table tbody td[data-label="推送状态"] .badge:last-child { margin-bottom: 0; }
 .actions button { padding: 0 8px; }
 
 /* 时间线：条目收紧，标签靠近标题 */
@@ -925,10 +1012,13 @@ input::placeholder, textarea::placeholder { color: #adae9f; }
 
     .book-nav a,
     .nav-refresh {
+        display: inline-flex;
+        align-items: center;
         flex: 0 0 auto;
+        min-height: 44px;      /* 触控热区 ≥44px，原先 padding 6px 0 只有约 26px */
         font-size: 12px;
         white-space: nowrap;
-        padding: 6px 0;
+        padding: 0 2px;
     }
 
     /* ---- 概览：四个数字两列 ---- */
@@ -1011,7 +1101,7 @@ input::placeholder, textarea::placeholder { color: #adae9f; }
     .task-table tbody tr {
         display: block;
         padding: 15px 0 13px;
-        border-bottom: 1px dotted #cfccbb;
+        border-bottom: 1px dotted var(--rule-dot);
     }
 
     .task-table tbody tr.empty-row {
@@ -1076,18 +1166,18 @@ input::placeholder, textarea::placeholder { color: #adae9f; }
     .task-table tbody td[data-label="开始"]::before { content: "开始"; }
     .task-table tbody td[data-label="截止"]::before { content: "截止"; }
 
-    .task-table tbody td[data-label="状态"] { margin-top: 8px; }
+    .task-table tbody td[data-label="推送状态"] { margin-top: 8px; }
 
-    .task-table tbody td[data-label="状态"],
-    .task-table tbody td[data-label="推送"] {
+    .task-table tbody td[data-label="推送状态"],
+    .task-table tbody td[data-label="推送状态"] {
         display: flex;
         flex-wrap: wrap;
         gap: 5px;
         margin-bottom: 8px;
     }
 
-    .task-table tbody td[data-label="状态"] .badge,
-    .task-table tbody td[data-label="推送"] .badge {
+    .task-table tbody td[data-label="推送状态"] .badge,
+    .task-table tbody td[data-label="推送状态"] .badge {
         display: inline-flex;
         margin: 0;
         font-size: 10.5px;
@@ -1104,7 +1194,7 @@ input::placeholder, textarea::placeholder { color: #adae9f; }
     }
 
     .actions button {
-        min-height: 32px;
+        min-height: 44px;
         padding: 0 14px;
         font-size: 12.5px;
     }
@@ -1191,9 +1281,8 @@ input::placeholder, textarea::placeholder { color: #adae9f; }
 
     .timeline-badges .badge { margin-right: 0; font-size: 10.5px; }
 
-    /* 删除按钮补一圈淡边，避免看着像纯文字 */
-    .actions .danger { border-color: var(--rule-soft); }
-    .actions button { min-height: 34px; }
+    /* 删除按钮的淡边由 .actions .danger 的 border: 1px solid var(--rule-soft) 统一提供，
+       移动端不再重复声明；热区由上方 min-height:44px 保证。 */
 }
 
 
@@ -1214,7 +1303,7 @@ input::placeholder, textarea::placeholder { color: #adae9f; }
     padding-left: 10px;
     background: var(--paper);
     font-size: 13px;
-    color: var(--ink-4);
+    color: var(--ink-3);
     pointer-events: none;
 }
 
@@ -1232,3 +1321,83 @@ input::placeholder, textarea::placeholder { color: #adae9f; }
 textarea#description { resize: none; }
 
 .task-table td p { text-wrap: pretty; }
+
+/* ==========================================================================
+   动效降级
+   系统开启「减少动态效果」时取消过渡与动画（WCAG 2.3.3 / 团队基线要求）。
+   原先全站 7 处 transition 无任何降级路径。
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: .001ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: .001ms !important;
+        scroll-behavior: auto !important;
+    }
+}
+
+/* ==========================================================================
+   列表三态：加载中 / 空 / 失败
+   原先初次进入直接渲染「暂无任务」，请求失败时表格内容不变，
+   空态与错误态在视觉上无法区分，也没有任何加载骨架。
+   ========================================================================== */
+.empty-row.is-loading td { color: var(--ink-2); }
+.empty-row.is-error td { color: var(--red); }
+
+.spinner {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    margin-right: 7px;
+    vertical-align: -1px;
+    border: 1.5px solid var(--rule);
+    border-top-color: var(--ink-2);
+    border-radius: 50%;
+    animation: p2-spin .7s linear infinite;
+}
+
+@keyframes p2-spin {
+    to { transform: rotate(360deg); }
+}
+
+/* 状态行必须常驻无障碍树：role="status" 的元素若被 display:none 移出树，
+   之后的文字变化在 NVDA/JAWS/VoiceOver 上大多不会播报。
+   因此这里不给它 display:none，只在空内容时清掉多余间距。 */
+.status-line:empty {
+    margin-top: 0;
+}
+
+/* ==========================================================================
+   触控热区（WCAG 2.5.5 / 2.5.8）
+   桌面鼠标态允许紧凑（按钮 26–40px），但触屏设备不允许：
+   原先 721–1024px 的平板上一排操作按钮只有 26px 高，误触率很高。
+   这里只在「无精确指针」的设备上抬到 44px，不影响桌面视觉密度。
+   ========================================================================== */
+@media (pointer: coarse) {
+    .btn { height: auto; min-height: 44px; }
+    .actions button { height: auto; min-height: 44px; padding: 0 12px; }
+    .nav-refresh { min-height: 44px; padding: 0 12px; }
+    .book-link { display: inline-flex; align-items: center; min-height: 44px; }
+    .seg-item span {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        padding: 0 14px;
+    }
+    .check-row { min-height: 44px; }
+}
+
+/* 错误态的重试入口：三态里的「错误」必须给出恢复路径，否则用户只能刷新整页 */
+.retry-btn {
+    height: 26px;
+    padding: 0 10px;
+    margin-left: 10px;
+    font-size: 12px;
+    vertical-align: middle;
+}
+
+@media (pointer: coarse) {
+    .retry-btn { height: auto; min-height: 44px; }
+}

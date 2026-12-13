@@ -3,11 +3,13 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <meta name="theme-color" content="#e6e3d9" />
+    <meta name="theme-color" content="#e5e2d8" />
     <title>任务提醒 · 日程本</title>
     <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body class="book-page">
+<!-- 跳转链接（WCAG 2.4.1）：键盘用户可跳过页眉与导航，直达任务列表 -->
+<a class="skip-link" href="#main-content">跳到主内容</a>
 <div class="sheet">
 
     <header class="mast">
@@ -50,7 +52,26 @@
     </section>
 
     <div class="book-body">
-        <main class="col-main">
+        <main class="col-main" id="main-content" tabindex="-1">
+
+            <section id="auth-gate" class="auth-gate" aria-labelledby="auth-gate-title" hidden>
+                <div class="entry-head">
+                    <h2 id="auth-gate-title">需要访问令牌</h2>
+                    <span class="entry-hint">接口已开启鉴权</span>
+                </div>
+                <p class="auth-gate-hint">令牌只保存在当前浏览器标签页，关闭标签页即失效，不写入 Cookie 或 localStorage。</p>
+                <form id="auth-gate-form">
+                    <div class="field">
+                        <label for="auth-gate-token">访问令牌</label>
+                        <input id="auth-gate-token" name="access-token" type="password" autocomplete="off" spellcheck="false" />
+                    </div>
+                    <p id="auth-gate-error" class="auth-gate-error" role="alert" hidden></p>
+                    <div class="entry-actions">
+                        <button class="btn btn-ink" type="submit">解锁</button>
+                        <button class="btn btn-line" type="button" id="auth-gate-clear">清除已存令牌</button>
+                    </div>
+                </form>
+            </section>
 
             <section id="task-panel" class="entry">
                 <div class="entry-head">
@@ -139,7 +160,7 @@
                     <div class="entry-actions">
                         <button class="btn btn-ink" type="submit" id="submit-task">保存任务</button>
                         <button class="btn btn-line hidden" type="button" id="cancel-edit">取消编辑</button>
-                        <span id="task-status" class="status-line hidden" role="status" aria-live="polite"></span>
+                        <span id="task-status" class="status-line" role="status" aria-live="polite"></span>
                     </div>
                 </form>
             </section>
@@ -170,8 +191,8 @@
                             <th scope="col" class="th-act">操作</th>
                         </tr>
                     </thead>
-                    <tbody id="task-table-body">
-                        <tr class="empty-row"><td colspan="6">暂无任务</td></tr>
+                    <tbody id="task-table-body" aria-busy="true">
+                        <tr class="empty-row is-loading"><td colspan="6"><span class="spinner" aria-hidden="true"></span>正在加载任务…</td></tr>
                     </tbody>
                 </table>
             </section>
@@ -208,7 +229,7 @@
                     <button class="btn btn-line" type="submit" id="save-settings">保存设置</button>
                     <button class="btn btn-line" type="button" id="test-webhook">测试推送</button>
                 </div>
-                <span id="settings-status" class="status-line hidden" role="status" aria-live="polite"></span>
+                <span id="settings-status" class="status-line" role="status" aria-live="polite"></span>
             </form>
 
             <p class="side-note">提醒会按任务开始、截止与每日时间发送到飞书群。测试推送只发送一条示例消息。</p>

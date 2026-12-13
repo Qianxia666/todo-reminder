@@ -1,2 +1,7 @@
 -r requirements.txt
 httpx==0.27.2
+# CI 的 test job 直接执行 `python -m pytest`，必须作为开发依赖显式安装。
+pytest==9.2.0
+# Pinned so a ruff upgrade cannot silently widen/narrow the lint gate.
+# Keep in sync with pyproject.toml [tool.ruff].lint.select.
+ruff==0.17.7

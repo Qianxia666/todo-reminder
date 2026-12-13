@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime
-from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -20,7 +19,7 @@ def _validate_hhmm(value: str) -> str:
     return value
 
 
-def _normalize_optional_text(value: object) -> Optional[str]:
+def _normalize_optional_text(value: object) -> str | None:
     if value is None:
         return None
     text = str(value).strip()
@@ -41,7 +40,7 @@ def _normalize_boundary(value: datetime, all_day: bool, *, is_end: bool) -> date
 
 def _end_must_not_be_before_start(
     start_at: datetime,
-    end_at: Optional[datetime],
+    end_at: datetime | None,
     *,
     start_all_day: bool = False,
     end_all_day: bool = False,
@@ -58,10 +57,10 @@ class TaskBase(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     title: str = Field(..., min_length=1, max_length=200)
-    description: Optional[str] = Field(None, max_length=2000)
+    description: str | None = Field(None, max_length=2000)
     start_at: datetime
     start_all_day: bool = False
-    end_at: Optional[datetime] = None
+    end_at: datetime | None = None
     end_all_day: bool = False
     daily_reminder: bool = False
 
@@ -75,11 +74,11 @@ class TaskBase(BaseModel):
 
     @field_validator("description", mode="before")
     @classmethod
-    def _normalize_description(cls, value: object) -> Optional[str]:
+    def _normalize_description(cls, value: object) -> str | None:
         return _normalize_optional_text(value)
 
     @model_validator(mode="after")
-    def _ensure_end_after_start(self) -> "TaskBase":
+    def _ensure_end_after_start(self) -> TaskBase:
         _end_must_not_be_before_start(
             self.start_at,
             self.end_at,
@@ -96,17 +95,17 @@ class TaskCreate(TaskBase):
 class TaskUpdate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    title: Optional[str] = Field(None, min_length=1, max_length=200)
-    description: Optional[str] = Field(None, max_length=2000)
-    start_at: Optional[datetime] = None
-    start_all_day: Optional[bool] = None
-    end_at: Optional[datetime] = None
-    end_all_day: Optional[bool] = None
-    daily_reminder: Optional[bool] = None
+    title: str | None = Field(None, min_length=1, max_length=200)
+    description: str | None = Field(None, max_length=2000)
+    start_at: datetime | None = None
+    start_all_day: bool | None = None
+    end_at: datetime | None = None
+    end_all_day: bool | None = None
+    daily_reminder: bool | None = None
 
     @field_validator("title")
     @classmethod
-    def _validate_title(cls, value: Optional[str]) -> Optional[str]:
+    def _validate_title(cls, value: str | None) -> str | None:
         if value is None:
             return None
         title = value.strip()
@@ -116,11 +115,11 @@ class TaskUpdate(BaseModel):
 
     @field_validator("description", mode="before")
     @classmethod
-    def _normalize_description(cls, value: object) -> Optional[str]:
+    def _normalize_description(cls, value: object) -> str | None:
         return _normalize_optional_text(value)
 
     @model_validator(mode="after")
-    def _ensure_end_after_start(self) -> "TaskUpdate":
+    def _ensure_end_after_start(self) -> TaskUpdate:
         if (
             self.start_at is not None
             and self.end_at is not None
@@ -140,7 +139,7 @@ class Task(TaskBase):
     id: int
     start_notified: bool
     end_notified: bool
-    last_daily_notified: Optional[date] = None
+    last_daily_notified: date | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -148,9 +147,12 @@ class Task(TaskBase):
 class Settings(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
+    # webhook_url 是飞书机器人的访问凭据（hook token 等同密码），HTTP 响应里
+    # 一律是掩码；webhook_configured 才是给前端判断"是否已配置"的权威信号。
     webhook_url: str = Field("", max_length=500)
     deadline_notice_minutes: int = Field(30, ge=1, le=10080)
     daily_reminder_time: str = Field("09:00")
+    webhook_configured: bool = Field(False)
 
     @field_validator("daily_reminder_time")
     @classmethod

@@ -1,14 +1,22 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import math
 import os
-from datetime import datetime, time as dtime, timedelta
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from datetime import time as dtime
 from http.client import HTTPException as HTTPProtocolException
 from threading import Event, Lock, Thread
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from . import database
@@ -16,6 +24,7 @@ from .timezone import BEIJING_TZ, ensure_beijing, now_in_beijing
 from .webhook_security import normalize_webhook_url
 
 logger = logging.getLogger(__name__)
+
 
 def _env_float(name: str, default: float, *, minimum: float) -> float:
     raw = os.getenv(name)
@@ -44,6 +53,26 @@ DEFAULT_CLAIM_TTL_SECONDS = max(
     MIN_CLAIM_TTL_SECONDS,
 )
 
+# Webhook retry / breaker defaults. Deliberately conservative: one delivery gets
+# at most 5 attempts, waiting 5s → 10s → 20s → 40s between them (capped at 60s),
+# and the total sleep budget stays inside the notification claim so a retry can
+# never outlive the claim and let another cycle double-push the same reminder.
+WEBHOOK_RETRY_BASE_SECONDS = _env_float("TODO_WEBHOOK_RETRY_BASE_SECONDS", 5.0, minimum=0.0)
+WEBHOOK_RETRY_FACTOR = _env_float("TODO_WEBHOOK_RETRY_FACTOR", 2.0, minimum=1.0)
+WEBHOOK_RETRY_MAX_DELAY_SECONDS = _env_float(
+    "TODO_WEBHOOK_RETRY_MAX_DELAY_SECONDS", 60.0, minimum=0.0
+)
+WEBHOOK_RETRY_MAX_ATTEMPTS = _env_int("TODO_WEBHOOK_RETRY_MAX_ATTEMPTS", 5, minimum=1)
+WEBHOOK_RETRY_BUDGET_SECONDS = _env_float("TODO_WEBHOOK_RETRY_BUDGET_SECONDS", 60.0, minimum=0.0)
+WEBHOOK_FAILURE_THRESHOLD = _env_int("TODO_WEBHOOK_FAILURE_THRESHOLD", 3, minimum=1)
+WEBHOOK_QUIET_WINDOW_SECONDS = _env_float("TODO_WEBHOOK_QUIET_WINDOW_SECONDS", 900.0, minimum=0.0)
+
+# 错过时间窗太久的提醒不再补推：进程停机 / 任务早已过期时，晚发进来的推送
+# 对用户没有价值，只会造成一次「轰炸」。默认 1 小时，可用环境变量覆盖。
+DEFAULT_STALE_REMINDER_WINDOW_SECONDS = _env_int(
+    "TODO_STALE_REMINDER_WINDOW_SECONDS", 3600, minimum=1
+)
+
 
 class _NoRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
@@ -52,31 +81,77 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 
 _WEBHOOK_OPENER = build_opener(_NoRedirectHandler())
 MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024
+# /api/settings/test 会把 detail 原样回给调用方（HTTP 400 响应体）。传输层异常
+# 的 str(exc) 里常含代理地址、DNS 服务器、errno 等内部拓扑，故对外只回固定文案，
+# 真实异常只写服务端日志。
+WEBHOOK_UNREACHABLE_MESSAGE = "无法连接 Webhook，请检查网络或 Webhook 地址后重试"
 
 
 def _open_webhook_request(request: Request):
     return _WEBHOOK_OPENER.open(request, timeout=WEBHOOK_TIMEOUT_SECONDS)
 
 
-def _validated_webhook_url(webhook: str) -> Optional[str]:
+def _validated_webhook_url(webhook: str) -> str | None:
     try:
         return normalize_webhook_url(webhook, allow_blank=False)
     except (TypeError, ValueError):
         return None
 
 
-def _post_webhook_text(webhook: str, message: str) -> Tuple[bool, str]:
+def _feishu_webhook_secret() -> str:
+    """Return the optional Feishu custom-bot signing secret.
+
+    Feishu rejects every push with code 19021 ("sign match fail") when the bot
+    has 签名校验 enabled. The secret therefore has to travel through the
+    environment, never through the settings table or the API responses.
+    """
+    return os.getenv("TODO_FEISHU_WEBHOOK_SECRET", "").strip()
+
+
+def _feishu_signature(timestamp: int, secret: str) -> str:
+    """Compute the Feishu custom-bot signature for ``timestamp``.
+
+    Feishu's documented algorithm: HMAC-SHA256 with ``"<timestamp>\\n<secret>"``
+    as the *key* and an empty message, base64 encoded. The receiver only
+    accepts signatures whose timestamp is inside its one-hour tolerance
+    window, so the timestamp must be created at send time — never cached at
+    task scheduling time.
+    """
+    string_to_sign = f"{timestamp}\n{secret}"
+    digest = hmac.new(string_to_sign.encode("utf-8"), b"", digestmod=hashlib.sha256).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def _build_webhook_payload(message: str, *, timestamp: int | None = None) -> dict[str, Any]:
+    """Build the outgoing text payload, signing it when a secret is configured."""
+    payload: dict[str, Any] = {"msg_type": "text", "content": {"text": message}}
+    secret = _feishu_webhook_secret()
+    if not secret:
+        return payload
+    signed_at = int(time.time()) if timestamp is None else int(timestamp)
+    payload["timestamp"] = str(signed_at)
+    payload["sign"] = _feishu_signature(signed_at, secret)
+    return payload
+
+
+def _post_webhook_text(webhook: str, message: str) -> tuple[bool, str]:
     validated_webhook = _validated_webhook_url(webhook)
     if not validated_webhook:
         return False, "Webhook 地址不符合安全策略"
 
-    payload = {
-        "msg_type": "text",
-        "content": {"text": message},
-    }
+    # S310 关注的 file:/自定义 scheme 面在这里被两道门挡住：
+    #   1) normalize_webhook_url 只放行 https（显式开启 TODO_ALLOW_INSECURE_WEBHOOK_HTTP
+    #      时才放行 http），并校验 host 白名单、拒绝内网/环回/保留 IP 字面量；
+    #   2) 下面在调用点再断言一次 scheme ∈ {http, https}，使 Request() 的入参
+    #      在本函数内即可自证，不必依赖跨模块推理。
+    if urlparse(validated_webhook).scheme not in {"http", "https"}:
+        logger.warning("Refusing webhook with non-http(s) scheme")
+        return False, "Webhook 地址必须是 http(s) 地址"
+
+    payload = _build_webhook_payload(message)
     request_body = json.dumps(payload).encode("utf-8")
     try:
-        request = Request(
+        request = Request(  # noqa: S310 — scheme 已限定为 http(s)，见上方两道校验
             validated_webhook,
             data=request_body,
             headers={"Content-Type": "application/json; charset=utf-8"},
@@ -108,9 +183,11 @@ def _post_webhook_text(webhook: str, message: str) -> Tuple[bool, str]:
         logger.warning("%s: %s", detail, response_text[:200])
         return False, detail
     except (URLError, OSError, HTTPProtocolException) as exc:
-        detail = getattr(exc, "reason", None)
-        logger.warning("Failed to call Feishu webhook: %s", detail or exc)
-        return False, str(detail or exc)
+        # 传输层异常的文本常带代理地址、DNS 解析器、errno 等内部拓扑信息；
+        # 它经 /api/settings/test 原样变成 HTTP 400 的 detail，等于给未授权方
+        # 免费侦察。细节只进服务端日志，回给调用方的永远是固定文案。
+        logger.warning("Failed to call Feishu webhook: %s", getattr(exc, "reason", None) or exc)
+        return False, WEBHOOK_UNREACHABLE_MESSAGE
 
     response_body: Any = None
     try:
@@ -144,7 +221,166 @@ def _post_webhook_text(webhook: str, message: str) -> Tuple[bool, str]:
     return True, "ok"
 
 
-def _parse_datetime(value: Optional[str]) -> Optional[datetime]:
+def _dispatch_webhook_text(webhook: str, message: str) -> tuple[bool, str]:
+    """Default transport used by :class:`WebhookDispatcher`.
+
+    Kept as an indirection so tests can inject a fake transport into the
+    dispatcher while production still resolves ``_post_webhook_text`` at call
+    time (module-level patches keep working).
+    """
+    return _post_webhook_text(webhook, message)
+
+
+@dataclass(frozen=True)
+class WebhookRetryPolicy:
+    """Bounded exponential backoff plus a circuit breaker for webhook pushes.
+
+    ``max_attempts``/``budget_seconds`` bound a single delivery, while
+    ``failure_threshold`` consecutive exhausted deliveries open a
+    ``quiet_window_seconds`` breaker: pushes are downgraded to local logs
+    instead of retrying against a dead Feishu endpoint every worker cycle.
+    """
+
+    base_delay: float = WEBHOOK_RETRY_BASE_SECONDS
+    factor: float = WEBHOOK_RETRY_FACTOR
+    max_attempts: int = WEBHOOK_RETRY_MAX_ATTEMPTS
+    max_delay: float = WEBHOOK_RETRY_MAX_DELAY_SECONDS
+    budget_seconds: float = WEBHOOK_RETRY_BUDGET_SECONDS
+    failure_threshold: int = WEBHOOK_FAILURE_THRESHOLD
+    quiet_window_seconds: float = WEBHOOK_QUIET_WINDOW_SECONDS
+
+    def delay_after(self, attempt: int) -> float:
+        """Seconds to wait before retrying after the 1-based ``attempt`` failed.
+
+        ``base_delay * factor ** (attempt - 1)`` capped by ``max_delay``, so the
+        sequence is monotonically non-decreasing and never unbounded.
+        """
+        if attempt < 1 or self.base_delay <= 0:
+            return 0.0
+        if self.factor <= 1:
+            return min(self.base_delay, self.max_delay)
+        try:
+            delay = self.base_delay * (self.factor ** (attempt - 1))
+        except OverflowError:  # absurd TODO_WEBHOOK_RETRY_MAX_ATTEMPTS from a typo'd env var
+            delay = float("inf")
+        return min(delay, self.max_delay)
+
+
+def retry_policy_for_claim(
+    claim_ttl_seconds: int, base: WebhookRetryPolicy | None = None
+) -> WebhookRetryPolicy:
+    """Clamp retries so one delivery always finishes inside its claim window.
+
+    Every attempt can cost up to ``WEBHOOK_TIMEOUT_SECONDS`` and the sleeps in
+    between cost their own time. If that total exceeds the claim TTL the next
+    worker cycle may claim the very same reminder and push it twice, so both
+    the attempt count and the sleep budget are derived from the claim window.
+    """
+    policy = base or WebhookRetryPolicy()
+    per_attempt = max(1, math.ceil(WEBHOOK_TIMEOUT_SECONDS))
+    attempts_that_fit = max(1, (claim_ttl_seconds - 1) // per_attempt)
+    max_attempts = max(1, min(policy.max_attempts, attempts_that_fit))
+    budget = max(
+        0.0, min(policy.budget_seconds, claim_ttl_seconds - 1 - per_attempt * max_attempts)
+    )
+    return replace(policy, max_attempts=max_attempts, budget_seconds=budget)
+
+
+class WebhookDispatcher:
+    """Retry + breaker layer around the single-attempt webhook transport.
+
+    ``_post_webhook_text`` stays single-attempt on purpose (a retry loop there
+    would turn the 30s worker cycle into a request storm); retries live here,
+    where the policy, the sleeper and the clock can all be injected.
+    """
+
+    def __init__(
+        self,
+        policy: WebhookRetryPolicy | None = None,
+        *,
+        sender: Callable[[str, str], tuple[bool, str]] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.policy = policy or WebhookRetryPolicy()
+        self._sender = sender
+        self._sleep = sleep
+        self._clock = clock
+        self._lock = Lock()
+        self._consecutive_failures = 0
+        self._silenced_until: float | None = None
+
+    @property
+    def silenced_until(self) -> float | None:
+        return self._silenced_until
+
+    def is_silenced(self) -> bool:
+        with self._lock:
+            return self._silenced_until is not None and self._clock() < self._silenced_until
+
+    def deliver(self, webhook: str, message: str) -> tuple[bool, str]:
+        """Push ``message`` with bounded retries; returns the last failure detail."""
+        policy = self.policy
+        if self._consume_silence():
+            return False, "Webhook 投递处于静默窗口，本轮跳过"
+
+        sender = self._sender or _dispatch_webhook_text
+        spent = 0.0
+        detail = "ok"
+        for attempt in range(1, policy.max_attempts + 1):
+            success, detail = sender(webhook, message)
+            if success:
+                self._record_success()
+                return True, detail
+            if attempt >= policy.max_attempts:
+                break
+            delay = policy.delay_after(attempt)
+            if spent + delay > policy.budget_seconds:
+                logger.warning(
+                    "Webhook retry budget (%.1fs) exhausted after %s attempt(s)",
+                    policy.budget_seconds,
+                    attempt,
+                )
+                break
+            if delay > 0:
+                self._sleep(delay)
+            spent += delay
+
+        self._record_failure(detail)
+        return False, detail
+
+    def _consume_silence(self) -> bool:
+        """True while muted; clears the breaker once the quiet window expired."""
+        with self._lock:
+            if self._silenced_until is None:
+                return False
+            if self._clock() < self._silenced_until:
+                return True
+            logger.info("Webhook quiet window elapsed; resuming delivery")
+            self._silenced_until = None
+            self._consecutive_failures = 0
+            return False
+
+    def _record_success(self) -> None:
+        with self._lock:
+            self._consecutive_failures = 0
+            self._silenced_until = None
+
+    def _record_failure(self, detail: str) -> None:
+        with self._lock:
+            self._consecutive_failures += 1
+            if self._consecutive_failures < self.policy.failure_threshold:
+                return
+            self._consecutive_failures = 0
+            self._silenced_until = self._clock() + self.policy.quiet_window_seconds
+            logger.error(
+                "Feishu webhook keeps failing (%s); muting pushes for %.0fs and downgrading to local logs",
+                detail,
+                self.policy.quiet_window_seconds,
+            )
+
+
+def _parse_datetime(value: str | None) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
@@ -158,7 +394,7 @@ def _format_human(dt: datetime) -> str:
     return ensure_beijing(dt).strftime("%Y-%m-%d %H:%M")
 
 
-def _format_task_time(task: Dict[str, Any], field_prefix: str) -> str:
+def _format_task_time(task: dict[str, Any], field_prefix: str) -> str:
     dt = _parse_datetime(task.get(f"{field_prefix}_at"))
     if not dt:
         return "未设置"
@@ -167,13 +403,13 @@ def _format_task_time(task: Dict[str, Any], field_prefix: str) -> str:
     return _format_human(dt)
 
 
-def _format_description(task: Dict[str, Any]) -> str:
+def _format_description(task: dict[str, Any]) -> str:
     description = task.get("description") or ""
     description_text = str(description).strip()
     return description_text or "无备注"
 
 
-def _build_message(header: str, rows: List[Tuple[str, str]], footer: Optional[str] = None) -> str:
+def _build_message(header: str, rows: list[tuple[str, str]], footer: str | None = None) -> str:
     lines = [header]
     lines.extend(f"{label}：{value}" for label, value in rows)
     if footer:
@@ -181,7 +417,7 @@ def _build_message(header: str, rows: List[Tuple[str, str]], footer: Optional[st
     return "\n".join(lines)
 
 
-def _parse_hhmm(value: Optional[str]) -> Optional[dtime]:
+def _parse_hhmm(value: str | None) -> dtime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
@@ -203,10 +439,21 @@ def _coerce_positive_int(value: object, *, default: int) -> int:
 class ReminderService:
     """Single-process reminder worker with DB-backed de-duplication."""
 
-    def __init__(self, interval_seconds: int = 30, claim_ttl_seconds: int = DEFAULT_CLAIM_TTL_SECONDS) -> None:
+    def __init__(
+        self,
+        interval_seconds: int = 30,
+        claim_ttl_seconds: int = DEFAULT_CLAIM_TTL_SECONDS,
+        *,
+        webhook_dispatcher: WebhookDispatcher | None = None,
+    ) -> None:
         self.interval_seconds = max(1, int(interval_seconds))
         self.claim_ttl_seconds = max(MIN_CLAIM_TTL_SECONDS, int(claim_ttl_seconds))
-        self._thread: Optional[Thread] = None
+        self.webhook_dispatcher = (
+            webhook_dispatcher
+            if webhook_dispatcher is not None
+            else WebhookDispatcher(retry_policy_for_claim(self.claim_ttl_seconds))
+        )
+        self._thread: Thread | None = None
         self._stop_event = Event()
         self._lifecycle_lock = Lock()
 
@@ -256,12 +503,34 @@ class ReminderService:
     def run_once(self) -> None:
         settings = database.get_settings()
         webhook = settings.get("webhook_url", "").strip()
-        deadline_notice_minutes = _coerce_positive_int(settings.get("deadline_notice_minutes"), default=30)
-        reminder_time = _parse_hhmm(settings.get("daily_reminder_time")) or dtime(hour=9, tzinfo=BEIJING_TZ)
+        deadline_notice_minutes = _coerce_positive_int(
+            settings.get("deadline_notice_minutes"), default=30
+        )
+        reminder_time = _parse_hhmm(settings.get("daily_reminder_time")) or dtime(
+            hour=9, tzinfo=BEIJING_TZ
+        )
         if not webhook:
             return
 
+        # Breaker open: no HTTP at all this cycle. Reminders stay un-notified in
+        # the DB, so they are delivered once the quiet window expires.
+        if self.webhook_dispatcher.is_silenced():
+            logger.warning("Feishu webhook is in its quiet window; skipping this reminder cycle")
+            return
+
         now = now_in_beijing()
+        # Retire everything that fell outside the late-delivery window *before*
+        # reading the due list, so a restart (or a long-idle worker) never
+        # flushes hours-old reminders to the user.
+        stale_window_seconds = _coerce_positive_int(
+            settings.get("stale_reminder_window_seconds"),
+            default=DEFAULT_STALE_REMINDER_WINDOW_SECONDS,
+        )
+        retired = database.expire_stale_notifications(stale_window_seconds, now=now)
+        if retired:
+            logger.info(
+                "Retired %s stale reminder(s) older than %ss", retired, stale_window_seconds
+            )
         tasks = database.list_tasks_for_reminders()
         for task in tasks:
             try:
@@ -271,7 +540,7 @@ class ReminderService:
             except Exception:
                 logger.exception("Failed to process reminder task %s", task.get("id"))
 
-    def _handle_start(self, task: Dict[str, Any], now: datetime, webhook: str) -> None:
+    def _handle_start(self, task: dict[str, Any], now: datetime, webhook: str) -> None:
         if task.get("start_notified"):
             return
         start_at = _parse_datetime(task.get("start_at"))
@@ -288,7 +557,9 @@ class ReminderService:
         )
         self._send_task_notification(task, "start", task.get("start_at") or "", webhook, message)
 
-    def _handle_deadline(self, task: Dict[str, Any], now: datetime, webhook: str, lead_minutes: int) -> None:
+    def _handle_deadline(
+        self, task: dict[str, Any], now: datetime, webhook: str, lead_minutes: int
+    ) -> None:
         if task.get("end_notified"):
             return
         end_at = _parse_datetime(task.get("end_at"))
@@ -309,7 +580,9 @@ class ReminderService:
         )
         self._send_task_notification(task, "end", task.get("end_at") or "", webhook, message)
 
-    def _handle_daily(self, task: Dict[str, Any], now: datetime, webhook: str, reminder_time: dtime) -> None:
+    def _handle_daily(
+        self, task: dict[str, Any], now: datetime, webhook: str, reminder_time: dtime
+    ) -> None:
         if not task.get("daily_reminder"):
             return
         start_at = _parse_datetime(task.get("start_at"))
@@ -336,17 +609,19 @@ class ReminderService:
             "请聚焦今日关键进展。",
         )
         notification_key = database.daily_notification_key(task, today_iso)
-        self._send_task_notification(task, "daily", notification_key, webhook, message, daily_date=today_iso)
+        self._send_task_notification(
+            task, "daily", notification_key, webhook, message, daily_date=today_iso
+        )
 
     def _send_task_notification(
         self,
-        task: Dict[str, Any],
+        task: dict[str, Any],
         notification_type: database.NotificationType,
         notification_key: str,
         webhook: str,
         message: str,
         *,
-        daily_date: Optional[str] = None,
+        daily_date: str | None = None,
     ) -> bool:
         task_id = int(task["id"])
         claim_token = database.claim_notification_with_token(
@@ -358,7 +633,7 @@ class ReminderService:
         webhook_sent = False
         completed = False
         try:
-            success, detail = _post_webhook_text(webhook, message)
+            success, detail = self.webhook_dispatcher.deliver(webhook, message)
             if not success:
                 logger.warning(
                     "Failed to send %s reminder for task %s: %s",
@@ -377,13 +652,19 @@ class ReminderService:
                 claim_token=claim_token,
             )
             if not completed:
-                logger.info("Reminder %s for task %s was superseded before completion", notification_type, task_id)
+                logger.info(
+                    "Reminder %s for task %s was superseded before completion",
+                    notification_type,
+                    task_id,
+                )
             return completed
         finally:
             if not webhook_sent:
-                database.release_notification_claim(task_id, notification_type, notification_key, claim_token)
+                database.release_notification_claim(
+                    task_id, notification_type, notification_key, claim_token
+                )
 
-    def send_test_message(self, webhook: str) -> Tuple[bool, str]:
+    def send_test_message(self, webhook: str) -> tuple[bool, str]:
         timestamp = now_in_beijing().strftime("%Y-%m-%d %H:%M:%S")
         message = f"飞书任务提醒连通性测试（{timestamp}）"
         return _post_webhook_text(webhook, message)

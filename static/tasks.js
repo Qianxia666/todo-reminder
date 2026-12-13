@@ -1,3 +1,5 @@
+import { apiFetch, bindAuthGate } from "./api_client.js";
+
 const text = {
     loadingInitial: "\u6b63\u5728\u52a0\u8f7d\u4efb\u52a1...",
     loadingManual: "\u6b63\u5728\u5237\u65b0\u4efb\u52a1...",
@@ -49,6 +51,16 @@ function init() {
     if (selectors.refresh) {
         selectors.refresh.addEventListener("click", () => loadTasks(true));
     }
+    bindAuthGate(
+        {
+            gate: document.getElementById("auth-gate"),
+            form: document.getElementById("auth-gate-form"),
+            input: document.getElementById("auth-gate-token"),
+            error: document.getElementById("auth-gate-error"),
+            clear: document.getElementById("auth-gate-clear"),
+        },
+        () => loadTasks(false),
+    );
     loadTasks(false);
 }
 
@@ -58,8 +70,9 @@ async function loadTasks(isManual) {
         selectors.refresh.setAttribute("aria-busy", "true");
     }
     setStatus(isManual ? text.loadingManual : text.loadingInitial, false);
+    renderTimelineLoading();
     try {
-        const response = await fetch("/api/tasks");
+        const response = await apiFetch("/api/tasks");
         if (!response.ok) throw new Error(text.fetchError);
         const data = await response.json();
         state.tasks = data.slice().sort(sortByStartDate);
@@ -67,15 +80,40 @@ async function loadTasks(isManual) {
         renderTimeline();
         hideStatus();
     } catch (error) {
-        selectors.list.innerHTML = "";
-        selectors.count.textContent = "0";
-        setStatus(error instanceof Error && error.message ? error.message : text.loadError, true);
+        /* fetch 在网络中断时抛 TypeError（英文 "Failed to fetch"），中文界面里要翻译掉 */
+        const message = error instanceof TypeError
+            ? "\u7f51\u7edc\u8fde\u63a5\u5931\u8d25\uff0c\u8bf7\u786e\u8ba4\u670d\u52a1\u6b63\u5728\u8fd0\u884c\u540e\u91cd\u8bd5"
+            : (error instanceof Error && error.message ? error.message : text.loadError);
+        /* 错误也画进列表本体：只清空的话，失败与「暂无任务」看起来一样 */
+        selectors.list.removeAttribute("role");
+        selectors.list.innerHTML = `
+            <div class="timeline-empty timeline-empty--error" role="note">
+                ${escapeHtml(message)}
+                <div><button type="button" class="btn btn-line retry-btn" data-retry>\u91cd\u8bd5</button></div>
+            </div>
+        `;
+        const retry = selectors.list.querySelector("[data-retry]");
+        if (retry) retry.addEventListener("click", () => loadTasks(true));
+        /* 数量置成「—」而不是 0：请求失败时条数未知，写 0 是在报错误数据 */
+        selectors.count.textContent = "\u2014";
+        setStatus(message, true);
     } finally {
         if (selectors.refresh) {
             selectors.refresh.disabled = false;
             selectors.refresh.removeAttribute("aria-busy");
         }
     }
+}
+
+/* 加载态：仅在还没有任何数据时出现，避免手动刷新把已有时间线清空 */
+function renderTimelineLoading() {
+    selectors.list.removeAttribute("role");
+    if (state.tasks.length) return;
+    selectors.list.innerHTML = `
+        <div class="timeline-empty timeline-empty--loading" role="note">
+            <span class="spinner" aria-hidden="true"></span>${text.loadingInitial}
+        </div>
+    `;
 }
 
 function sortByStartDate(a, b) {
@@ -96,6 +134,7 @@ function parseDateValue(value) {
 
 function renderTimeline() {
     if (!state.tasks.length) {
+        selectors.list.removeAttribute("role");
         selectors.list.innerHTML = `
             <div class="timeline-empty" role="note">
                 ${text.empty}
@@ -103,6 +142,8 @@ function renderTimeline() {
         `;
         return;
     }
+    /* 有条目时才挂 role="list"，保证 list 的直接子元素全是 listitem */
+    selectors.list.setAttribute("role", "list");
     selectors.list.innerHTML = state.tasks.map(renderTimelineItem).join("");
 }
 
@@ -193,14 +234,13 @@ function escapeHtml(content) {
 
 function setStatus(message, isError) {
     if (!selectors.status) return;
+    /* 不切 display:none：role="status" 被移出无障碍树后，恢复可见时的文字不会被播报 */
     selectors.status.textContent = message;
     selectors.status.classList.toggle("error", Boolean(isError));
-    selectors.status.classList.toggle("hidden", !message);
 }
 
 function hideStatus() {
     if (!selectors.status) return;
     selectors.status.textContent = "";
-    selectors.status.classList.add("hidden");
     selectors.status.classList.remove("error");
 }

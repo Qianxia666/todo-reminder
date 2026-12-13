@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime, time as dtime
+from datetime import datetime
+from datetime import time as dtime
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import FileResponse
@@ -13,7 +15,15 @@ from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import database
-from .models import Settings, SettingsUpdate, Task, TaskCreate, TaskUpdate, WebhookTestRequest
+from .api_auth import ApiAuthMiddleware
+from .models import (
+    Settings,
+    SettingsUpdate,
+    Task,
+    TaskCreate,
+    TaskUpdate,
+    WebhookTestRequest,
+)
 from .reminder import ReminderService
 from .timezone import BEIJING_TZ, ensure_beijing
 
@@ -23,8 +33,31 @@ BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIR = BASE_DIR.parent / "static"
 
 
+# One site-wide policy, no per-path exceptions. It is this strict because the
+# shipped frontend genuinely has no inline <script>/<style>, no inline event
+# handlers, no `eval`/`new Function`, no dynamic `.style.` writes and no
+# third-party assets — verified by tests/test_api.py::test_html_pages_send_strict_csp
+# and ::test_static_js_avoids_csp_hostile_patterns rather than assumed here.
+# `frame-ancestors 'none'` mirrors the `x-frame-options: DENY` header below so the
+# two mechanisms cannot drift apart.
+CONTENT_SECURITY_POLICY = "; ".join(
+    (
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "img-src 'self' data:",
+        "font-src 'self'",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+    )
+)
+
+
 class SecurityHeadersMiddleware:
-    """Add conservative browser/cache headers without breaking FastAPI docs."""
+    """Add conservative browser/cache headers without breaking the frontend."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -34,20 +67,29 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
-        path = scope.get("path", "")
-
         async def send_with_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
-                headers = list(message.get("headers", []))
+                # Drop any cache-control emitted upstream, then set ours once, so
+                # the final response never carries two conflicting directives.
+                headers = [
+                    (name, value)
+                    for name, value in message.get("headers", [])
+                    if name.lower() != b"cache-control"
+                ]
                 headers.extend(
                     [
                         (b"x-content-type-options", b"nosniff"),
                         (b"x-frame-options", b"DENY"),
                         (b"referrer-policy", b"no-referrer"),
+                        (
+                            b"content-security-policy",
+                            CONTENT_SECURITY_POLICY.encode("ascii"),
+                        ),
+                        # Every response may carry task text / webhook state, so the
+                        # whole app is uncacheable, not just /api/*.
+                        (b"cache-control", b"no-store"),
                     ]
                 )
-                if path.startswith("/api/"):
-                    headers.append((b"cache-control", b"no-store"))
                 message["headers"] = headers
             await send(message)
 
@@ -75,7 +117,39 @@ async def lifespan(_: FastAPI):
         reminder_service.stop()
 
 
-app = FastAPI(title="Feishu Task Reminder", version="0.4.0", lifespan=lifespan)
+# /docs, /redoc and /openapi.json are intentionally OFF (behaviour change vs.
+# 0.4.0).
+# Measured on FastAPI 0.166.0, the HTML doc pages load
+#   CSS  https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css
+#   JS   https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js
+#   icon https://fastapi.tiangolo.com/img/favicon.png
+# and inject an *inline* <script> bootstrap block. Keeping them would force
+# 'unsafe-inline' plus three third-party origins into the CSP for the whole
+# site, i.e. exactly the policy this project is trying to avoid.
+# /openapi.json is a separate exposure: it is plain JSON (so CSP-irrelevant),
+# but serving it anonymously hands the full route map and request/response
+# models (/api/settings, /api/settings/test included) to unauthenticated
+# callers, i.e. free reconnaissance. The contract is therefore not published
+# over HTTP at all; it stays obtainable out-of-band for release-time client
+# generation by calling `app.openapi()` in a local session. Re-enabling any of
+# the three is a deliberate change that must ship a path-scoped CSP exception
+# (HTML pages) or an explicit access-control story (schema), plus an update to
+# this comment.
+app = FastAPI(
+    title="Feishu Task Reminder",
+    version="0.4.0",
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
+# Registration order matters. Starlette inserts each new middleware at the head
+# of the stack, so the *last* one added ends up outermost. ApiAuthMiddleware is
+# added first and SecurityHeadersMiddleware second, which makes the security
+# headers wrap the auth layer: a 401/403 body then leaves the process with the
+# same CSP, `cache-control: no-store` and `x-content-type-options` as any other
+# response, and nothing can short-circuit in front of the guard.
+app.add_middleware(ApiAuthMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.mount("/static", NoCacheStaticFiles(directory=FRONTEND_DIR), name="static")
 
@@ -93,7 +167,9 @@ def _ensure_datetime(value: Any, field_name: str) -> datetime:
         try:
             return ensure_beijing(datetime.fromisoformat(value))
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=f"字段 {field_name} 的时间格式不正确") from exc
+            raise HTTPException(
+                status_code=400, detail=f"字段 {field_name} 的时间格式不正确"
+            ) from exc
     if value is None or value == "":
         raise HTTPException(status_code=400, detail=f"字段 {field_name} 不能为空")
     raise HTTPException(status_code=400, detail=f"字段 {field_name} 的时间格式不正确")
@@ -135,7 +211,9 @@ def _normalize_stored_datetime(value: Any, all_day: bool, *, is_end: bool) -> st
     return _normalize_datetime(dt, all_day, is_end=is_end).isoformat()
 
 
-def _prepare_task_payload(data: Mapping[str, Any], *, existing: Mapping[str, Any] | None = None) -> Dict[str, Any]:
+def _prepare_task_payload(
+    data: Mapping[str, Any], *, existing: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     merged = {**(existing or {}), **dict(data)}
     required_fields = ["title", "start_at", "start_all_day"]
     for field in required_fields:
@@ -147,13 +225,17 @@ def _prepare_task_payload(data: Mapping[str, Any], *, existing: Mapping[str, Any
         raise HTTPException(status_code=400, detail="字段 title 不能为空")
 
     start_all_day = bool(merged.get("start_all_day"))
-    start_dt = _normalize_datetime(_ensure_datetime(merged["start_at"], "start_at"), start_all_day, is_end=False)
+    start_dt = _normalize_datetime(
+        _ensure_datetime(merged["start_at"], "start_at"), start_all_day, is_end=False
+    )
 
     end_at_value = merged.get("end_at")
     end_all_day = bool(merged.get("end_all_day"))
     end_dt = None
     if end_at_value:
-        end_dt = _normalize_datetime(_ensure_datetime(end_at_value, "end_at"), end_all_day, is_end=True)
+        end_dt = _normalize_datetime(
+            _ensure_datetime(end_at_value, "end_at"), end_all_day, is_end=True
+        )
 
     _validate_time_window(start_dt, end_dt)
     return {
@@ -171,14 +253,18 @@ def _should_reset_start(existing: Mapping[str, Any], payload: Mapping[str, Any])
     existing_start = _normalize_stored_datetime(
         existing.get("start_at"), bool(existing.get("start_all_day")), is_end=False
     )
-    return payload["start_at"] != existing_start or payload["start_all_day"] != int(bool(existing["start_all_day"]))
+    return payload["start_at"] != existing_start or payload["start_all_day"] != int(
+        bool(existing["start_all_day"])
+    )
 
 
 def _should_reset_end(existing: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
     existing_end = _normalize_stored_datetime(
         existing.get("end_at"), bool(existing.get("end_all_day")), is_end=True
     )
-    return payload["end_at"] != existing_end or payload["end_all_day"] != int(bool(existing.get("end_all_day")))
+    return payload["end_at"] != existing_end or payload["end_all_day"] != int(
+        bool(existing.get("end_all_day"))
+    )
 
 
 @app.get("/", response_class=FileResponse)
@@ -191,21 +277,20 @@ async def read_tasks_page() -> FileResponse:
     return _file_response("tasks.html")
 
 
-@app.get("/api/tasks", response_model=List[Task])
-def list_tasks() -> List[Task]:
+@app.get("/api/tasks", response_model=list[Task])
+def list_tasks() -> list[Task]:
     return database.list_tasks()
 
 
 @app.post("/api/tasks", response_model=Task, status_code=201)
 def create_task(task: TaskCreate) -> Task:
     payload = _prepare_task_payload(task.model_dump())
-    created = database.create_task(payload)
-    return created  # type: ignore[return-value]
+    return database.create_task(payload)
 
 
 def _build_task_mutation(
     existing: Mapping[str, Any], patch: Mapping[str, Any]
-) -> Tuple[Dict[str, Any], Sequence[database.NotificationType]]:
+) -> tuple[dict[str, Any], Sequence[database.NotificationType]]:
     payload = _prepare_task_payload(patch, existing=existing)
     reset_start = _should_reset_start(existing, payload)
     reset_end = _should_reset_end(existing, payload)
@@ -248,23 +333,71 @@ def delete_task(task_id: int) -> Response:
     return Response(status_code=204)
 
 
+# 飞书 webhook 的最后一段 token 就是凭据：拿到它就能往该群发任意消息。
+# 因此 /api/settings 的读写响应一律只回掩码（保留 scheme/host/路径前缀，仅替换
+# token），前端用 webhook_configured 判断状态；前端回传掩码时服务端解引用库里
+# 的真实地址，掩码永远不会被当真值写回数据库。
+WEBHOOK_URL_MASK_MARKER = "****"
+
+
+def mask_webhook_url(url: str) -> str:
+    """Mask the hook token, keeping enough context to tell webhooks apart."""
+    text = (url or "").strip()
+    if not text:
+        return ""
+    head, sep, token = text.rpartition("/")
+    if not sep or not token:
+        return WEBHOOK_URL_MASK_MARKER
+    suffix = token[-4:] if len(token) > 8 else ""
+    return f"{head}/{WEBHOOK_URL_MASK_MARKER}{suffix}"
+
+
+def _is_masked_webhook(value: str) -> bool:
+    return WEBHOOK_URL_MASK_MARKER in value
+
+
+def _stored_webhook_url() -> str:
+    return str(database.get_settings().get("webhook_url") or "")
+
+
+def _settings_view(settings: Mapping[str, Any]) -> Settings:
+    stored = str(settings.get("webhook_url") or "")
+    return Settings(
+        webhook_url=mask_webhook_url(stored),
+        deadline_notice_minutes=int(settings["deadline_notice_minutes"]),
+        daily_reminder_time=str(settings["daily_reminder_time"] or "09:00"),
+        webhook_configured=bool(stored),
+    )
+
+
 @app.get("/api/settings", response_model=Settings)
 def read_settings() -> Settings:
-    return database.get_settings()
+    return _settings_view(database.get_settings())
 
 
 @app.post("/api/settings", response_model=Settings)
 def update_settings(payload: SettingsUpdate) -> Settings:
-    return database.update_settings(
-        payload.webhook_url.strip(),
-        payload.deadline_notice_minutes,
-        payload.daily_reminder_time,
+    webhook_url = payload.webhook_url.strip()
+    if _is_masked_webhook(webhook_url):
+        # 前端原样回传掩码 = "保持现有 webhook 不变"。
+        webhook_url = _stored_webhook_url()
+        if not webhook_url:
+            raise HTTPException(status_code=400, detail="Webhook 地址不能为空")
+    return _settings_view(
+        database.update_settings(
+            webhook_url,
+            payload.deadline_notice_minutes,
+            payload.daily_reminder_time,
+        )
     )
 
 
 @app.post("/api/settings/test")
-async def test_settings_connectivity(payload: WebhookTestRequest) -> Dict[str, str]:
+async def test_settings_connectivity(payload: WebhookTestRequest) -> dict[str, str]:
     webhook = payload.webhook_url.strip()
+    if _is_masked_webhook(webhook):
+        # 允许"测试已保存的 webhook"：掩码 -> 库内真实地址，明文不出服务端。
+        webhook = _stored_webhook_url()
     if not webhook:
         raise HTTPException(status_code=400, detail="Webhook 地址不能为空")
     success, detail = await run_in_threadpool(reminder_service.send_test_message, webhook)

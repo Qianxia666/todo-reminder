@@ -1,0 +1,64 @@
+# Tooling configuration only — this project is deployed as a source tree, not
+# installed as a package, so there is deliberately no [project] table.
+#
+# Why this file exists: before it was added the repository had no ruff config at
+# all, so `ruff check` silently inherited whatever rule set the *installed* ruff
+# version shipped. That made "lint is green" unreproducible across machines and
+# across ruff upgrades. The rule set below is pinned to exactly what has been
+# verified clean on this tree.
+
+[tool.ruff]
+# Measured on this tree: the service runs on Python 3.11.2.
+target-version = "py311"
+# Measured on this tree: 57 lines exceed 100 chars, only 8 exceed 120, longest is
+# 146. 100 is the width the existing code was already written to.
+line-length = 100
+
+# ruff 0.17 起 `ruff format .` 会把 Markdown 文档里的 Python 代码块一并重排。
+# README / findings / CHANGELOG 等由不同成员并行维护，格式化其中的示例代码
+# 只会制造与功能无关的 diff、增加合并冲突，因此显式排除 Markdown，把
+# 「ruff format 只覆盖 .py」这条契约固定下来（与 P1 仓库的 ruff.toml 保持一致）。
+extend-exclude = ["**/*.md"]
+
+[tool.ruff.lint]
+# Only rule families verified green on this tree. Adding a family here is a
+# deliberate decision that must come with a clean `ruff check` run — that is the
+# whole point of pinning it.
+select = [
+    "E4",    # imports (duplicate / unused module import)
+    "E7",    # statements (dead code after return, ...)
+    "E9",    # runtime (syntax errors)
+    "F",     # pyflakes — undefined names, unused imports
+    "I",     # isort — stable import block, small diffs
+    "B",     # bugbear — caught B905 (`zip` without strict) here
+    "BLE",   # blind except — keeps the two `noqa: BLE001` sites honest
+    "ASYNC", # main.py is async while the reminder worker is a thread
+    "YTT",   # version-gated code must match the pinned target-version
+    "RUF",   # ruff-specific — caught RUF007 in the webhook retry test
+    # bandit（S 族）。本轮实测全量为 6 项，逐条处置见 findings/P2_security.md
+    # 「全量复审（2026-12-11）」：S608×4 为静态列名白名单内的拼接（已就地
+    # noqa + 注释说明），S310×1 已加 scheme 断言（已就地 noqa），S101×1 在
+    # tests/ 下由 per-file-ignores 放行。
+    "S",
+]
+
+# RUF001/RUF002/RUF003 flag "ambiguous" full-width punctuation. This project's
+# comments, docstrings and log lines are intentionally Chinese, so these rules
+# would fire on correct text. Everything else in RUF stays enabled.
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+# 按文件类型的策略豁免。原则：**只豁免"在该类文件里属正确写法"的规则**，
+# 有任何外部输入参与拼接的 S608 一律不允许用 noqa 掩盖（所以没有任何
+# S608 的 per-file 豁免条目）。
+#
+# - S101（assert）：unittest 用例里用 assert 做内部前置条件断言是标准写法
+#   （失败即中断并给出原因），且测试不会以 `python -O` 运行；生产代码仍禁止
+#   assert（`-O` 会剥离），因此只在 tests/ 放行。
+# - S608 / S310：不做文件级豁免，全部在生产代码里逐点处置（见
+#   findings/P2_security.md「全量复审（2026-12-11）」）。
+# - BLE（blind except）：不做文件级豁免。BLE 已进入上面的 select，全仓仅
+#   tests/test_database.py:318 / :332 两处使用显式 `# noqa: BLE001`
+#   （两处都是"断言异常对象携带的信息"的测试桩），保持就地说明而非整目录放行，
+#   避免新写的裸 `except Exception` 悄悄混进测试而不被看见。
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101"]

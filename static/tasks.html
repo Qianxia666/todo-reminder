@@ -3,11 +3,13 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <meta name="theme-color" content="#e6e3d9" />
+    <meta name="theme-color" content="#e5e2d8" />
     <title>任务时间线 · 日程本</title>
     <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body class="book-page">
+<!-- 跳转链接（WCAG 2.4.1）：键盘用户可跳过页眉与导航，直达时间线 -->
+<a class="skip-link" href="#main-content">跳到主内容</a>
 <div class="sheet">
 
     <header class="mast">
@@ -32,9 +34,30 @@
         </button>
     </nav>
 
-    <main class="timeline-main">
-        <div id="timeline-status" class="status-line hidden" role="status" aria-live="polite"></div>
-        <div id="timeline-list" class="timeline-list" role="list"></div>
+    <main class="timeline-main" id="main-content" tabindex="-1">
+        <section id="auth-gate" class="auth-gate" aria-labelledby="auth-gate-title" hidden>
+            <div class="entry-head">
+                <h2 id="auth-gate-title">需要访问令牌</h2>
+                <span class="entry-hint">接口已开启鉴权</span>
+            </div>
+            <p class="auth-gate-hint">令牌只保存在当前浏览器标签页，关闭标签页即失效，不写入 Cookie 或 localStorage。</p>
+            <form id="auth-gate-form">
+                <div class="field">
+                    <label for="auth-gate-token">访问令牌</label>
+                    <input id="auth-gate-token" name="access-token" type="password" autocomplete="off" spellcheck="false" />
+                </div>
+                <p id="auth-gate-error" class="auth-gate-error" role="alert" hidden></p>
+                <div class="entry-actions">
+                    <button class="btn btn-ink" type="submit">解锁</button>
+                    <button class="btn btn-line" type="button" id="auth-gate-clear">清除已存令牌</button>
+                </div>
+            </form>
+        </section>
+        <div id="timeline-status" class="status-line" role="status" aria-live="polite"></div>
+        <!-- role="list" 由 tasks.js 在有条目时才挂上：
+             空/加载/错误三态插入的是 div[role=note]，直接放进 role="list"
+             会违反 ARIA 允许子角色的约束（list 只允许 listitem）。 -->
+        <div id="timeline-list" class="timeline-list"></div>
     </main>
 
     <footer class="sheet-foot">

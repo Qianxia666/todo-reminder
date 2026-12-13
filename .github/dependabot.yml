@@ -1,0 +1,44 @@
+# P2 todo-reminder · Dependabot
+#
+# 三个 ecosystem 各自独立更新，互不牵连：
+#   - pip            : requirements.txt / requirements-dev.txt 的钉版升级
+#   - github-actions  : 把 40 位 SHA 锁的 action 升到新版本（Dependabot 会改写 SHA）
+#   - docker          : Dockerfile 基础镜像（python:3.11-slim）
+#
+# 注意：`Dockerfile:1` 已把基础镜像锁到 digest
+# python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34，
+# 因此下面的 docker ecosystem 只会在上游有新 digest 时才提 PR，不会悄悄把 tag 换成新内容。
+# 若将来需要升级 Python 小版本，改 `Dockerfile:1` 并重新取 digest，本文件无需改动。
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(pip)"
+    labels:
+      - dependencies
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(actions)"
+    labels:
+      - dependencies
+      - ci
+
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "deps(docker)"
+    labels:
+      - dependencies
+      - docker

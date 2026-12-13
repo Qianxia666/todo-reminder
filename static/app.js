@@ -1,8 +1,12 @@
+import { apiFetch, bindAuthGate } from "./api_client.js";
+
 const state = {
     tasks: [],
     editingId: null,
     settings: {
+        // 服务端只回掩码；webhook_configured 才是"是否已配置"的权威信号
         webhook_url: "",
+        webhook_configured: false,
         deadline_notice_minutes: 30,
         daily_reminder_time: "09:00",
     },
@@ -144,6 +148,12 @@ async function readApiErrorMessage(response, fallbackMessage) {
 }
 
 function getErrorMessage(error, fallbackMessage) {
+    /* fetch 在网络中断、跨域失败或服务未启动时抛的是 TypeError，
+       message 为英文 "Failed to fetch"，直接显示会让中文界面突然冒出英文。
+       这里统一翻译；业务错误走 Error 分支，原样保留后端文案。 */
+    if (error instanceof TypeError) {
+        return "网络连接失败，请确认服务正在运行后重试";
+    }
     return error instanceof Error && error.message ? error.message : fallbackMessage;
 }
 
@@ -151,7 +161,9 @@ function updateOverviewMetrics() {
     if (!selectors.metricTotalTasks) return;
     const pendingStartCount = state.tasks.filter((task) => !task.start_notified).length;
     const pendingEndCount = state.tasks.filter((task) => task.end_at && !task.end_notified).length;
-    const webhookConfigured = Boolean(state.settings.webhook_url?.trim());
+    const webhookConfigured = Boolean(
+        state.settings.webhook_configured || state.settings.webhook_url?.trim(),
+    );
 
     selectors.metricTotalTasks.textContent = String(state.tasks.length);
     selectors.metricPendingStart.textContent = String(pendingStartCount);
@@ -191,6 +203,19 @@ function init() {
     endModeRadios.forEach((radio) => radio.addEventListener("change", syncEndModeVisibility));
     syncStartModeVisibility();
     syncEndModeVisibility();
+    bindAuthGate(
+        {
+            gate: document.getElementById("auth-gate"),
+            form: document.getElementById("auth-gate-form"),
+            input: document.getElementById("auth-gate-token"),
+            error: document.getElementById("auth-gate-error"),
+            clear: document.getElementById("auth-gate-clear"),
+        },
+        () => {
+            loadSettings();
+            loadTasks();
+        },
+    );
     loadSettings();
     loadTasks();
 }
@@ -214,8 +239,9 @@ function getSelectedRadioValue(name) {
 
 async function loadTasks(options = {}) {
     const { preserveTaskStatus = false } = options;
+    showTaskListLoading();
     try {
-        const response = await fetch("/api/tasks");
+        const response = await apiFetch("/api/tasks");
         if (!response.ok) throw new Error(await readApiErrorMessage(response, "无法获取任务"));
         state.tasks = (await response.json()).slice().sort(sortTasks);
         renderTasks();
@@ -224,12 +250,37 @@ async function loadTasks(options = {}) {
             setTaskStatus("", false);
         }
     } catch (error) {
-        setTaskStatus(getErrorMessage(error, "加载任务失败"), true);
+        const message = getErrorMessage(error, "加载任务失败");
+        showTaskListError(message);
+        setTaskStatus(message, true);
     }
+}
+
+/* 加载态：只在列表还没有任何数据时出现，避免保存后的刷新造成闪烁 */
+function showTaskListLoading() {
+    /* aria-busy 先挂上：已有数据时虽然不替换内容，但重试/刷新过程仍要告知读屏器 */
+    selectors.tableBody.setAttribute("aria-busy", "true");
+    if (state.tasks.length) return;
+    selectors.tableBody.innerHTML =
+        '<tr class="empty-row is-loading"><td colspan="6">'
+        + '<span class="spinner" aria-hidden="true"></span>正在加载任务…'
+        + '</td></tr>';
+}
+
+/* 错误态：把失败画进表格本体，否则「请求失败」与「暂无任务」在视觉上无法区分 */
+function showTaskListError(message) {
+    selectors.tableBody.removeAttribute("aria-busy");
+    selectors.tableBody.innerHTML =
+        `<tr class="empty-row is-error"><td colspan="6">${escapeHtml(message)}`
+        + '<button type="button" class="btn btn-line retry-btn" data-retry>重试</button>'
+        + '</td></tr>';
+    const retry = selectors.tableBody.querySelector("button[data-retry]");
+    if (retry) retry.addEventListener("click", () => loadTasks());
 }
 
 
 function renderTasks() {
+    selectors.tableBody.removeAttribute("aria-busy");
     if (!state.tasks.length) {
         selectors.tableBody.innerHTML = `<tr class="empty-row"><td colspan="6">${uiText.table.empty}</td></tr>`;
         return;
@@ -237,6 +288,9 @@ function renderTasks() {
     selectors.tableBody.innerHTML = state.tasks
         .map((task) => {
             const safeTitle = escapeHtml(task.title);
+            /* id 也要转义后才进属性：当前是整数，但接口改成字符串时
+               `data-edit="${task.id}"` 会成为属性注入点 */
+            const safeId = escapeHtml(task.id);
             const description = task.description ? `<div class="description">${escapeHtml(task.description)}</div>` : "";
             return `
             <tr>
@@ -249,8 +303,8 @@ function renderTasks() {
                 <td data-label="${uiText.table.status}">${renderBadges(task)}</td>
                 <td data-label="${uiText.table.reminder}">${renderReminderMode(task)}</td>
                 <td class="actions" data-label="${uiText.table.actions}">
-                    <button type="button" class="secondary" data-edit="${task.id}" aria-label="编辑${safeTitle}">${uiText.table.edit}</button>
-                    <button type="button" class="danger" data-delete="${task.id}" aria-label="删除${safeTitle}">${uiText.table.delete}</button>
+                    <button type="button" class="secondary" data-edit="${safeId}" aria-label="编辑${safeTitle}">${uiText.table.edit}</button>
+                    <button type="button" class="danger" data-delete="${safeId}" aria-label="删除${safeTitle}">${uiText.table.delete}</button>
                 </td>
             </tr>`;
         })
@@ -339,7 +393,7 @@ async function handleTaskSubmit(event) {
     selectors.submitTask.setAttribute("aria-busy", "true");
     selectors.submitTask.textContent = isEdit ? "更新中..." : "保存中...";
     try {
-        const response = await fetch(url, {
+        const response = await apiFetch(url, {
             method,
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
@@ -452,7 +506,12 @@ function beginEditTask(taskId) {
     syncStartModeVisibility();
     syncEndModeVisibility();
     syncDateTimeShells();
-    selectors.title.scrollIntoView({ behavior: "smooth", block: "start" });
+    const prefersReducedMotion = window.matchMedia
+        && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    selectors.title.scrollIntoView({
+        behavior: prefersReducedMotion ? "auto" : "smooth",
+        block: "start",
+    });
 }
 
 function setRadioValue(name, value) {
@@ -483,7 +542,7 @@ async function deleteTask(taskId) {
         deleteButton.textContent = "删除中...";
     }
     try {
-        const response = await fetch(`/api/tasks/${taskId}`, { method: "DELETE" });
+        const response = await apiFetch(`/api/tasks/${taskId}`, { method: "DELETE" });
         if (!response.ok) throw new Error(await readApiErrorMessage(response, "删除失败"));
         await loadTasks();
         if (state.editingId === taskId) {
@@ -502,23 +561,27 @@ async function deleteTask(taskId) {
 }
 
 function setTaskStatus(message, isError = false) {
+    /* 不切 display:none：role="status" 一旦被移出无障碍树，
+       重新可见时的文字变化在 NVDA/JAWS/VoiceOver 上不会被播报 */
     selectors.taskStatus.textContent = message;
     selectors.taskStatus.classList.toggle("error", isError);
-    selectors.taskStatus.classList.toggle("hidden", !message);
 }
 
 async function loadSettings() {
     try {
-        const response = await fetch("/api/settings");
+        const response = await apiFetch("/api/settings");
         if (!response.ok) throw new Error(await readApiErrorMessage(response, "无法获取设置"));
         const data = await response.json();
         state.settings = {
             webhook_url: data.webhook_url || "",
+            webhook_configured: Boolean(data.webhook_configured),
             deadline_notice_minutes: data.deadline_notice_minutes,
             daily_reminder_time: data.daily_reminder_time || "09:00",
         };
         selectors.deadline.value = data.deadline_notice_minutes;
-        selectors.webhook.value = data.webhook_url;
+        // 掩码只作为提示放进 placeholder：写进输入框会在"保存"时被当成新地址提交
+        selectors.webhook.value = "";
+        selectors.webhook.placeholder = data.webhook_url || "https://open.feishu.cn/...";
         selectors.dailyReminderTime.value = data.daily_reminder_time || "09:00";
         updateOverviewMetrics();
         setSettingsStatus("", false);
@@ -530,8 +593,10 @@ async function loadSettings() {
 async function handleSettingsSubmit(event) {
     event.preventDefault();
     setSettingsStatus("", false);
+    const typedWebhook = selectors.webhook.value.trim();
     const payload = {
-        webhook_url: selectors.webhook.value.trim(),
+        // 输入框留空 = 沿用已保存的 webhook；回传服务端下发的掩码，由服务端解引用
+        webhook_url: typedWebhook || state.settings.webhook_url || "",
         deadline_notice_minutes: Number(selectors.deadline.value) || 1,
         daily_reminder_time: selectors.dailyReminderTime.value || "09:00",
     };
@@ -539,7 +604,7 @@ async function handleSettingsSubmit(event) {
     selectors.saveSettings.setAttribute("aria-busy", "true");
     selectors.saveSettings.textContent = "保存中...";
     try {
-        const response = await fetch("/api/settings", {
+        const response = await apiFetch("/api/settings", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
@@ -550,11 +615,13 @@ async function handleSettingsSubmit(event) {
         const data = await response.json();
         state.settings = {
             webhook_url: data.webhook_url || "",
+            webhook_configured: Boolean(data.webhook_configured),
             deadline_notice_minutes: data.deadline_notice_minutes,
             daily_reminder_time: data.daily_reminder_time || "09:00",
         };
         selectors.deadline.value = data.deadline_notice_minutes;
-        selectors.webhook.value = data.webhook_url || "";
+        selectors.webhook.value = "";
+        selectors.webhook.placeholder = data.webhook_url || "https://open.feishu.cn/...";
         selectors.dailyReminderTime.value = data.daily_reminder_time || "09:00";
         updateOverviewMetrics();
         setSettingsStatus("设置已保存");
@@ -569,7 +636,8 @@ async function handleSettingsSubmit(event) {
 
 async function handleTestWebhook() {
     setSettingsStatus("", false);
-    const webhookUrl = selectors.webhook.value.trim();
+    // 输入框留空且已保存过 = 测试已保存的 webhook（服务端用掩码解引用，明文不出服务端）
+    const webhookUrl = selectors.webhook.value.trim() || state.settings.webhook_url || "";
     if (!webhookUrl) {
         setSettingsStatus("请输入 Webhook 地址", true);
         return;
@@ -579,7 +647,7 @@ async function handleTestWebhook() {
     selectors.testWebhook.textContent = "测试中...";
     setSettingsStatus("测试请求正在进行中……", false);
     try {
-        const response = await fetch("/api/settings/test", {
+        const response = await apiFetch("/api/settings/test", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ webhook_url: webhookUrl }),
@@ -601,5 +669,4 @@ async function handleTestWebhook() {
 function setSettingsStatus(message, isError = false) {
     selectors.settingsStatus.textContent = message;
     selectors.settingsStatus.classList.toggle("error", isError);
-    selectors.settingsStatus.classList.toggle("hidden", !message);
 }

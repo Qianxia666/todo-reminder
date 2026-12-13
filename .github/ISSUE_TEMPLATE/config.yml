@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞（请走私下渠道）
+    url: https://github.com/Qianxia666/todo-reminder/blob/main/SECURITY.md
+    about: 鉴权缺失、SSRF、Webhook token 泄露等安全问题，请按 SECURITY.md 的私有漏洞报告流程提交，不要开公开 Issue。
+  - name: 部署与使用问题
+    url: https://github.com/Qianxia666/todo-reminder/blob/main/README.md
+    about: 先看 README 的部署步骤、常见问题与部署完成检查清单；多数环境问题在那里已有答案。
