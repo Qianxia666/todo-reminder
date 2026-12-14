@@ -496,6 +496,24 @@ def _daily_notification_is_pending(row: sqlite3.Row, notification_key: str) -> b
     return bool(row["daily_reminder"]) and row["last_daily_notified"] != daily_date
 
 
+def _schedule_point(value: Any) -> str | None:
+    """Return the minute-precision canonical form of a schedule timestamp.
+
+    Legacy rows can carry seconds, and the API rewrites them to minute
+    precision with an explicit +08:00 offset on the next edit. An in-flight
+    reminder claim still carries the raw string read before that edit, so
+    comparing raw strings would make a valid claim look stale and the same
+    reminder would be sent twice after an unrelated change.
+    """
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return ensure_beijing(parsed).replace(second=0, microsecond=0).isoformat()
+
+
 def _notification_is_pending(
     conn: sqlite3.Connection,
     task_id: int,
@@ -514,12 +532,14 @@ def _notification_is_pending(
     if row is None:
         return False
     if notification_type == "start":
-        return not row["start_notified"] and row["start_at"] == notification_key
+        return not row["start_notified"] and _schedule_point(row["start_at"]) == _schedule_point(
+            notification_key
+        )
     if notification_type == "end":
         return (
             not row["end_notified"]
             and row["end_at"] is not None
-            and row["end_at"] == notification_key
+            and _schedule_point(row["end_at"]) == _schedule_point(notification_key)
         )
     if notification_type == "daily":
         return _daily_notification_is_pending(row, notification_key)
@@ -643,26 +663,49 @@ def complete_notification(
                 conn.commit()
                 return False
 
-            if notification_type == "start":
-                cursor = conn.execute(
-                    "UPDATE tasks SET start_notified = 1, updated_at = ? "
-                    "WHERE id = ? AND start_notified = 0 AND start_at = ?",
-                    (now_iso, task_id, notification_key),
-                )
-            elif notification_type == "end":
-                cursor = conn.execute(
-                    "UPDATE tasks SET end_notified = 1, updated_at = ? "
-                    "WHERE id = ? AND end_notified = 0 AND end_at = ?",
-                    (now_iso, task_id, notification_key),
-                )
+            completed = False
+            if notification_type in {"start", "end"}:
+                column = "start_at" if notification_type == "start" else "end_at"
+                # BEGIN IMMEDIATE 已持有写锁：先读后判与随后的 UPDATE 不会被
+                # 并发编辑插入，分钟精度比较不会放过真正的改期。
+                current = conn.execute(
+                    f"SELECT {column} AS value FROM tasks WHERE id = ?",  # noqa: S608
+                    (task_id,),
+                ).fetchone()
+                schedule_matches = current is not None and _schedule_point(
+                    current["value"]
+                ) == _schedule_point(notification_key)
+                if notification_type == "start":
+                    completed = (
+                        schedule_matches
+                        and conn.execute(
+                            "UPDATE tasks SET start_notified = 1, updated_at = ? "
+                            "WHERE id = ? AND start_notified = 0",
+                            (now_iso, task_id),
+                        ).rowcount
+                        == 1
+                    )
+                else:
+                    completed = (
+                        schedule_matches
+                        and conn.execute(
+                            "UPDATE tasks SET end_notified = 1, updated_at = ? "
+                            "WHERE id = ? AND end_notified = 0",
+                            (now_iso, task_id),
+                        ).rowcount
+                        == 1
+                    )
             elif notification_type == "daily":
                 if daily_date is None:
                     raise ValueError("daily_date is required for daily notification completion")
-                cursor = conn.execute(
-                    "UPDATE tasks SET last_daily_notified = ?, updated_at = ? "
-                    "WHERE id = ? AND daily_reminder = 1 "
-                    "AND (last_daily_notified IS NULL OR last_daily_notified != ?)",
-                    (daily_date, now_iso, task_id, daily_date),
+                completed = (
+                    conn.execute(
+                        "UPDATE tasks SET last_daily_notified = ?, updated_at = ? "
+                        "WHERE id = ? AND daily_reminder = 1 "
+                        "AND (last_daily_notified IS NULL OR last_daily_notified != ?)",
+                        (daily_date, now_iso, task_id, daily_date),
+                    ).rowcount
+                    == 1
                 )
             else:
                 raise ValueError(f"Unsupported notification type: {notification_type}")
@@ -679,7 +722,7 @@ def complete_notification(
                     (task_id, notification_type, notification_key),
                 )
             conn.commit()
-            return cursor.rowcount == 1
+            return completed
         except Exception:
             conn.rollback()
             raise

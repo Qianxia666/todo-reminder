@@ -357,7 +357,12 @@ def mask_webhook_url(url: str) -> str:
     text = (url or "").strip()
     if not text:
         return ""
-    parsed = urlsplit(text)
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        # 库里的历史值可能来自写入校验上线之前（例如 "http://["），读路径
+        # 不能因为一条脏数据就让 GET/POST /api/settings 全部 500。
+        return WEBHOOK_URL_MASK_MARKER
     # 只看 path：query / fragment 属于地址参数，不能混进 token 的末 4 位。
     path = parsed.path.rstrip("/")
     head, sep, token = path.rpartition("/")
