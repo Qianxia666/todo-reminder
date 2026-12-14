@@ -24,6 +24,7 @@ from .models import (
     TaskCreate,
     TaskUpdate,
     WebhookTestRequest,
+    _validate_hhmm,
 )
 from .reminder import ReminderService
 from .timezone import BEIJING_TZ, ensure_beijing
@@ -404,10 +405,25 @@ def _stored_webhook_url() -> str:
 
 def _settings_view(settings: Mapping[str, Any]) -> Settings:
     stored = str(settings.get("webhook_url") or "")
+    # 库里可能有历史/手工写入的非法值：webhook_url 已在 mask 里兜底，这里把
+    # 另外两个字段也归一化，避免一条脏数据让整个设置页 500 且无法自救。
+    try:
+        minutes = int(settings["deadline_notice_minutes"])
+    except (KeyError, TypeError, ValueError):
+        minutes = 30
+    if not 1 <= minutes <= 10080:
+        minutes = 30
+
+    time_text = str(settings["daily_reminder_time"] or "09:00")
+    try:
+        time_text = _validate_hhmm(time_text)
+    except ValueError:
+        time_text = "09:00"
+
     return Settings(
         webhook_url=mask_webhook_url(stored),
-        deadline_notice_minutes=int(settings["deadline_notice_minutes"]),
-        daily_reminder_time=str(settings["daily_reminder_time"] or "09:00"),
+        deadline_notice_minutes=minutes,
+        daily_reminder_time=time_text,
         webhook_configured=bool(stored),
     )
 

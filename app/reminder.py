@@ -215,7 +215,13 @@ def _deliver_webhook_text(webhook: str, message: str) -> WebhookDelivery:
                 logger.warning("Webhook response exceeded %s bytes", MAX_WEBHOOK_RESPONSE_BYTES)
                 return WebhookDelivery(False, "Webhook 返回内容过大", "upstream")
             encoding = response.headers.get_content_charset("utf-8")
-            response_text = response_bytes.decode(encoding, errors="replace")
+            try:
+                response_text = response_bytes.decode(encoding, errors="replace")
+            except LookupError:
+                # 上游声明了不存在的 charset（如 charset=bogus）时 decode 抛
+                # LookupError，它不在外层传输层异常的捕获范围内，会穿透成 500。
+                logger.warning("Unknown webhook response charset %r, fallback to utf-8", encoding)
+                response_text = response_bytes.decode("utf-8", errors="replace")
     except HTTPError as exc:
         status_code = exc.code
         try:
