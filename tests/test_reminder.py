@@ -123,6 +123,28 @@ class ReminderLifecycleTests(unittest.TestCase):
             )
         send.assert_not_called()
 
+    def test_deadline_reminder_never_fires_before_start(self) -> None:
+        # 提前提醒窗口（30 分钟）比任务本身还长：10:20 截止、10:00 开始的任务
+        # 不能在 09:50 就收到截止提醒。
+        task = _task(start_at="2026-07-19T10:00:00+08:00", end_at="2026-07-19T10:20:00+08:00")
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_deadline(
+                task,
+                datetime(2026, 7, 19, 9, 55, tzinfo=BEIJING_TZ),
+                "https://example.com/hook",
+                30,
+            )
+        send.assert_not_called()
+
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_deadline(
+                task,
+                datetime(2026, 7, 19, 10, 0, tzinfo=BEIJING_TZ),
+                "https://example.com/hook",
+                30,
+            )
+        send.assert_called_once()
+
     def test_deadline_reminder_opens_at_lead_time_not_earlier(self) -> None:
         task = _task(end_at="2026-07-19T17:00:00+08:00")
         with patch.object(self.service, "_send_task_notification") as send:

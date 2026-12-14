@@ -7,6 +7,7 @@ from datetime import datetime
 from datetime import time as dtime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import FileResponse
@@ -294,11 +295,10 @@ def _build_task_mutation(
     payload = _prepare_task_payload(patch, existing=existing)
     reset_start = _should_reset_start(existing, payload)
     reset_end = _should_reset_end(existing, payload)
-    reset_daily = (
-        reset_start
-        or reset_end
-        or payload["daily_reminder"] != int(bool(existing.get("daily_reminder")))
-    )
+    # 只有「每日提醒」开关本身翻转时才清空 last_daily_notified。改期不重置：
+    # 每日 claim key 携带日程快照（database.daily_notification_key），旧快照
+    # 自然失效，而当天已推送过的事实必须保留，否则改期会让同一天再推一次。
+    reset_daily = payload["daily_reminder"] != int(bool(existing.get("daily_reminder")))
 
     if reset_start:
         payload["start_notified"] = 0
@@ -345,15 +345,29 @@ def mask_webhook_url(url: str) -> str:
     text = (url or "").strip()
     if not text:
         return ""
-    head, sep, token = text.rpartition("/")
+    parsed = urlsplit(text)
+    # 只看 path：query / fragment 属于地址参数，不能混进 token 的末 4 位。
+    path = parsed.path.rstrip("/")
+    head, sep, token = path.rpartition("/")
     if not sep or not token:
         return WEBHOOK_URL_MASK_MARKER
     suffix = token[-4:] if len(token) > 8 else ""
-    return f"{head}/{WEBHOOK_URL_MASK_MARKER}{suffix}"
+    masked_path = f"{head}/{WEBHOOK_URL_MASK_MARKER}{suffix}"
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}{masked_path}"
+    return masked_path
 
 
-def _is_masked_webhook(value: str) -> bool:
-    return WEBHOOK_URL_MASK_MARKER in value
+def _mask_matches_stored(value: str) -> bool:
+    """True when ``value`` is exactly the mask of the stored webhook.
+
+    Strict equality (instead of ``"****" in value``) is what makes "keep the
+    existing hook" unambiguous: only the mask this server would have emitted for
+    the currently stored URL counts, never any text that happens to contain the
+    marker.
+    """
+    stored = _stored_webhook_url()
+    return bool(stored) and value == mask_webhook_url(stored)
 
 
 def _stored_webhook_url() -> str:
@@ -378,11 +392,17 @@ def read_settings() -> Settings:
 @app.post("/api/settings", response_model=Settings)
 def update_settings(payload: SettingsUpdate) -> Settings:
     webhook_url = payload.webhook_url.strip()
-    if _is_masked_webhook(webhook_url):
+    if payload.clear_webhook:
+        # 显式清除：设置页勾选「清除 Webhook」才会走到这里；普通的「留空」
+        # 由前端回传掩码表示保持原值。
+        webhook_url = ""
+    elif _mask_matches_stored(webhook_url):
         # 前端原样回传掩码 = "保持现有 webhook 不变"。
         webhook_url = _stored_webhook_url()
-        if not webhook_url:
-            raise HTTPException(status_code=400, detail="Webhook 地址不能为空")
+    elif WEBHOOK_URL_MASK_MARKER in webhook_url:
+        # 既不是库内地址的精确掩码、也不是普通地址：多半是过期或伪造的掩码，
+        # 写进库只会得到一个永远发不出去的 Webhook。
+        raise HTTPException(status_code=400, detail="Webhook 掩码已失效，请重新输入完整地址")
     return _settings_view(
         database.update_settings(
             webhook_url,
@@ -395,9 +415,11 @@ def update_settings(payload: SettingsUpdate) -> Settings:
 @app.post("/api/settings/test")
 async def test_settings_connectivity(payload: WebhookTestRequest) -> dict[str, str]:
     webhook = payload.webhook_url.strip()
-    if _is_masked_webhook(webhook):
+    if _mask_matches_stored(webhook):
         # 允许"测试已保存的 webhook"：掩码 -> 库内真实地址，明文不出服务端。
         webhook = _stored_webhook_url()
+    elif WEBHOOK_URL_MASK_MARKER in webhook:
+        raise HTTPException(status_code=400, detail="Webhook 掩码已失效，请重新输入完整地址")
     if not webhook:
         raise HTTPException(status_code=400, detail="Webhook 地址不能为空")
     success, detail = await run_in_threadpool(reminder_service.send_test_message, webhook)

@@ -23,6 +23,7 @@ const selectors = {
     settingsStatus: document.getElementById("settings-status"),
     deadline: document.getElementById("deadline-minutes"),
     webhook: document.getElementById("webhook"),
+    clearWebhook: document.getElementById("clear-webhook"),
     dailyReminder: document.getElementById("daily-reminder"),
     dailyReminderTime: document.getElementById("daily-reminder-time"),
     cancelEdit: document.getElementById("cancel-edit"),
@@ -172,7 +173,7 @@ function updateOverviewMetrics() {
     selectors.metricWebhookState.classList.toggle("is-muted", !webhookConfigured);
     selectors.metricDailyTime.textContent = webhookConfigured
         ? `每日 ${state.settings.daily_reminder_time || "09:00"} 推送`
-        : "留空时暂停所有推送";
+        : "未配置 Webhook 时暂停推送";
 }
 
 function initDateTimeShells() {
@@ -594,11 +595,14 @@ async function handleSettingsSubmit(event) {
     event.preventDefault();
     setSettingsStatus("", false);
     const typedWebhook = selectors.webhook.value.trim();
+    const clearWebhook = Boolean(selectors.clearWebhook && selectors.clearWebhook.checked);
     const payload = {
-        // 输入框留空 = 沿用已保存的 webhook；回传服务端下发的掩码，由服务端解引用
-        webhook_url: typedWebhook || state.settings.webhook_url || "",
+        /* 勾选「清除 Webhook」= 显式删除已存地址；否则输入框留空时回传服务端
+           下发的掩码，由服务端按严格等值判定为「保持现有地址」。 */
+        webhook_url: clearWebhook ? "" : typedWebhook || state.settings.webhook_url || "",
         deadline_notice_minutes: Number(selectors.deadline.value) || 1,
         daily_reminder_time: selectors.dailyReminderTime.value || "09:00",
+        clear_webhook: clearWebhook,
     };
     selectors.saveSettings.disabled = true;
     selectors.saveSettings.setAttribute("aria-busy", "true");
@@ -623,6 +627,8 @@ async function handleSettingsSubmit(event) {
         selectors.webhook.value = "";
         selectors.webhook.placeholder = data.webhook_url || "https://open.feishu.cn/...";
         selectors.dailyReminderTime.value = data.daily_reminder_time || "09:00";
+        // 清除是一次性动作：保存成功后勾选状态必须复位，否则下次保存会再次清空。
+        if (selectors.clearWebhook) selectors.clearWebhook.checked = false;
         updateOverviewMetrics();
         setSettingsStatus("设置已保存");
     } catch (error) {

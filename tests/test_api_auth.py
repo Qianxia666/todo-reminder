@@ -137,6 +137,30 @@ class LocalModeAuthTests(AppTestCase):
                 response = client.get("/api/tasks", headers={"origin": origin})
                 self.assertEqual(response.status_code, 200, response.text)
 
+    def test_configured_origins_and_trusted_proxy_survive_a_host_rewrite(self) -> None:
+        env = patch.dict(os.environ, {"TODO_ALLOWED_ORIGINS": "", "TODO_TRUST_PROXY": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+        # 反代把 Host 改写成上游地址后，外部域名既不等于 Host 也不是回环
+        client = self.primed_client("http://upstream.internal:8000")
+        external = {"origin": "https://todo.example.com"}
+        self.assertEqual(client.get("/api/tasks", headers=external).status_code, 403)
+
+        with patch.dict(os.environ, {"TODO_ALLOWED_ORIGINS": "https://todo.example.com"}):
+            self.assertEqual(client.get("/api/tasks", headers=external).status_code, 200)
+            wrong_scheme = {"origin": "http://todo.example.com"}
+            self.assertEqual(client.get("/api/tasks", headers=wrong_scheme).status_code, 403)
+
+        with patch.dict(os.environ, {"TODO_ALLOWED_ORIGINS": "todo.example.com"}):
+            self.assertEqual(client.get("/api/tasks", headers=external).status_code, 200)
+
+        forwarded = {**external, "x-forwarded-host": "todo.example.com, proxy.internal"}
+        with patch.dict(os.environ, {"TODO_TRUST_PROXY": "1"}):
+            self.assertEqual(client.get("/api/tasks", headers=forwarded).status_code, 200)
+        # 没显式信任代理时，客户端伪造的 X-Forwarded-Host 必须被忽略
+        self.assertEqual(client.get("/api/tasks", headers=forwarded).status_code, 403)
+
     def test_refusals_still_carry_the_security_headers(self) -> None:
         client = self.make_client()
         client.get("/")

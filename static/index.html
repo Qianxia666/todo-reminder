@@ -47,7 +47,7 @@
         <div class="ledger-cell ledger-note-cell">
             <span class="ledger-label">飞书通知</span>
             <strong class="ledger-state" id="metric-webhook-state">未配置</strong>
-            <span class="ledger-note" id="metric-daily-time">留空时暂停所有推送</span>
+            <span class="ledger-note" id="metric-daily-time">未配置 Webhook 时暂停推送</span>
         </div>
     </section>
 
@@ -207,8 +207,17 @@
                 <div class="field">
                     <label for="webhook">飞书 Webhook</label>
                     <input id="webhook" type="url" maxlength="500" placeholder="https://open.feishu.cn/..." />
-                    <small class="hint">留空时暂停所有飞书推送</small>
+                    <small class="hint">留空 = 保持已保存的地址；需要停用推送请勾选下方「清除 Webhook」</small>
                 </div>
+
+                <label class="check-row" for="clear-webhook">
+                    <input type="checkbox" id="clear-webhook" />
+                    <span class="check-box" aria-hidden="true"></span>
+                    <span class="check-copy">
+                        <strong>清除 Webhook</strong>
+                        <span>保存后删除已保存的地址，所有飞书推送暂停</span>
+                    </span>
+                </label>
 
                 <div class="field">
                     <label for="deadline-minutes">提前提醒</label>

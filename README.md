@@ -109,6 +109,8 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `TODO_API_TOKEN` | 空 | 空 = 本地模式（同源 CSRF 双提交）；有值 = 令牌模式，`/api/*` 必须携带 Bearer 或 `X-API-Token`。 |
+| `TODO_ALLOWED_ORIGINS` | 空 | 反向代理改写 `Host` 时额外放行的 Origin，逗号分隔，支持 `https://todo.example.com` 或纯 host；留空则只认 `Host` 与回环地址。 |
+| `TODO_TRUST_PROXY` | 关闭 | 设为 `1`/`true`/`yes`/`on` 时用 `X-Forwarded-Host` 的首个值参与 Origin 比对，仅限可信反代之后启用。 |
 | `TODO_FEISHU_WEBHOOK_SECRET` | 空 | 飞书机器人「签名校验」密钥；配置后每条推送附带 `timestamp` + `sign`，只从环境变量读取。 |
 | `TODO_ALLOWED_WEBHOOK_HOSTS` | 空 | 追加允许的 Webhook 域名，逗号分隔，支持 `*.example.com` 通配。 |
 | `TODO_ALLOW_PRIVATE_WEBHOOK_HOSTS` | 关闭 | 设为 `1`/`true`/`yes`/`on` 才允许 Webhook 指向内网、环回或保留 IP 字面量。 |
@@ -144,13 +146,13 @@ environment:
 
 **时间线页 `/tasks`**：按开始时间从早到晚排列，圆点表示开始、短横表示截止，可手动刷新。
 
-**Webhook 掩码**：`GET /api/settings` 只返回 `https://open.feishu.cn/.../****abcd` 形式的掩码与 `webhook_configured` 布尔值，明文不出服务端。前端输入框留空表示沿用已保存地址；把掩码原样回传时，服务端会解引用库里的真实地址，不会把掩码写回数据库。
+**Webhook 掩码**：`GET /api/settings` 只返回 `https://open.feishu.cn/.../****abcd` 形式的掩码与 `webhook_configured` 布尔值，明文不出服务端。前端输入框留空表示沿用已保存地址；把掩码原样回传时，服务端会解引用库里的真实地址，不会把掩码写回数据库。需要真正清除地址时，提交 `clear_webhook: true` 与空 `webhook_url`（设置页对应「清除 Webhook」勾选）。
 
 **令牌模式**：页面加载时若接口返回 401/403，会弹出令牌输入框；令牌只写入 `sessionStorage`，关闭标签页即失效，不写 Cookie 或 `localStorage`。轮换令牌 = 改 `TODO_API_TOKEN` 并重启。
 
 **时区与精度**：所有时间按 `Asia/Shanghai` 解释与展示。不带时区的 `2026-12-14T09:00` 视为北京时间 09:00；全天开始归一为 `00:00`、全天截止归一为 `23:59`；比较精度为分钟，轮询在 `17:00:30` 到达仍会处理 17:00 的提醒。
 
-**改期与补发**：只改标题不会重置提醒状态；改开始或截止时间只重置受影响的那一类，并同时重置每日提醒。服务停机期间错过的开始/截止提醒，在 1 小时窗口内仍会补发，更早的会被跳过。
+**改期与补发**：只改标题不会重置提醒状态；改开始或截止时间只重置受影响的那一类。每日提醒的「今天已推送」不会被改期清掉（每日 claim key 自带日程快照，旧快照自然失效），只有「每日提醒」开关翻转才会重置，因此改期不会在当天重复推送。服务停机期间错过的开始/截止提醒，在 1 小时窗口内仍会补发，更早的会被跳过。
 
 ### API
 
@@ -354,6 +356,8 @@ The application does not read `.env` itself (there is no `python-dotenv`). `dock
 | Variable | Default | Description |
 | --- | --- | --- |
 | `TODO_API_TOKEN` | empty | Empty = local mode with same-origin CSRF; set = token mode, every `/api/*` call needs Bearer or `X-API-Token`. |
+| `TODO_ALLOWED_ORIGINS` | empty | Extra origins accepted when a reverse proxy rewrites `Host`, comma-separated, `https://todo.example.com` or a bare host; empty means only `Host` and loopback origins. |
+| `TODO_TRUST_PROXY` | off | Set to `1`/`true`/`yes`/`on` to compare `Origin` against the first `X-Forwarded-Host` value; only behind a trusted proxy. |
 | `TODO_FEISHU_WEBHOOK_SECRET` | empty | Signing secret for the Feishu bot; when set, pushes include `timestamp` and `sign`. Environment only, never stored. |
 | `TODO_ALLOWED_WEBHOOK_HOSTS` | empty | Extra allowed webhook hosts, comma-separated; `*.example.com` wildcards work. |
 | `TODO_ALLOW_PRIVATE_WEBHOOK_HOSTS` | off | Set to `1`/`true`/`yes`/`on` to allow private, loopback or reserved IP literals. |
@@ -389,13 +393,13 @@ environment:
 
 **Timeline (`/tasks`)** — tasks ordered by start time, with a dot for the start and a dash for the deadline, plus a manual refresh button.
 
-**Webhook masking** — `GET /api/settings` returns a masked URL such as `https://open.feishu.cn/.../****abcd` plus a `webhook_configured` flag; the plaintext never leaves the server. Leaving the input empty keeps the stored URL, and echoing the mask back makes the server resolve the real value rather than overwrite it.
+**Webhook masking** — `GET /api/settings` returns a masked URL such as `https://open.feishu.cn/.../****abcd` plus a `webhook_configured` flag; the plaintext never leaves the server. Leaving the input empty keeps the stored URL, and echoing the mask back makes the server resolve the real value rather than overwrite it. To actually remove the URL, send `clear_webhook: true` with an empty `webhook_url` (the "clear webhook" checkbox in the settings panel).
 
 **Token mode** — on a 401/403 the page shows a token prompt. The token is kept in `sessionStorage` only: it disappears when the tab closes and is never written to cookies or `localStorage`. Rotating the token means changing `TODO_API_TOKEN` and restarting.
 
 **Time zone and precision** — everything is interpreted and displayed in `Asia/Shanghai`. A naive `2026-12-14T09:00` means 09:00 Beijing time; all-day starts normalize to `00:00` and all-day deadlines to `23:59`. Comparisons are minute-based, so a tick at `17:00:30` still handles the 17:00 reminder.
 
-**Rescheduling and catch-up** — editing only the title leaves reminder state untouched; changing a start or deadline resets just that reminder and the daily marker. Start/deadline reminders missed while the service was down are still delivered within the one-hour window; anything older is skipped.
+**Rescheduling and catch-up** — editing only the title leaves reminder state untouched; changing a start or deadline resets just that reminder. The daily marker is not cleared by rescheduling (its claim key carries the schedule snapshot, so an old snapshot simply stops matching); only toggling the daily switch resets it, which keeps a rescheduled task from pushing twice on the same day. Start/deadline reminders missed while the service was down are still delivered within the one-hour window; anything older is skipped.
 
 ### API
 

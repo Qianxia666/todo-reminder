@@ -29,6 +29,13 @@ even reach the token / CSRF comparison. The comparison is on the hostname only:
 the same app is legitimately reachable as ``127.0.0.1`` and ``localhost`` with
 different ports behind a proxy.
 
+A reverse proxy that rewrites ``Host`` to its upstream address would otherwise
+make every same-origin ``/api/*`` call look cross-origin. ``TODO_ALLOWED_ORIGINS``
+therefore accepts a comma-separated allow-list (``scheme://host[:port]`` or a bare
+host), and ``TODO_TRUST_PROXY=1`` lets the first ``X-Forwarded-Host`` value stand
+in for ``Host``. Both are opt-in: with neither set, only the ``Host`` value and
+loopback origins are accepted.
+
 Neither mode authenticates a *person*: there is no user table, no session and no
 password. That is the documented single-operator design; the threat closed here
 is "another local process / another website", not "another tenant". The reasoning
@@ -48,6 +55,11 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 #: Environment variable that switches the API from local mode to token mode.
 AUTH_ENV_VAR = "TODO_API_TOKEN"
+#: Comma-separated extra origins honoured on top of ``Host``/loopback, either
+#: ``scheme://host[:port]`` or a bare host. Empty (the default) means "no extra".
+ALLOWED_ORIGINS_ENV_VAR = "TODO_ALLOWED_ORIGINS"
+#: Set to ``1`` when a trusted reverse proxy sets ``X-Forwarded-Host``.
+TRUST_PROXY_ENV_VAR = "TODO_TRUST_PROXY"
 #: Double-submit cookie handed to the browser by the two HTML pages.
 CSRF_COOKIE = "todo_csrf"
 #: Header the frontend / scripts must echo the cookie value in.
@@ -55,6 +67,7 @@ CSRF_HEADER = b"x-csrf-token"
 
 _ORIGIN_HEADER = b"origin"
 _HOST_HEADER = b"host"
+_FORWARDED_HOST_HEADER = b"x-forwarded-host"
 _COOKIE_HEADER = b"cookie"
 _AUTHORIZATION_HEADER = b"authorization"
 _API_TOKEN_HEADER = b"x-api-token"
@@ -70,6 +83,36 @@ def _read_env_token() -> str:
     lets an operator rotate the token with a restart rather than a code change.
     """
     return os.environ.get(AUTH_ENV_VAR, "").strip()
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _allowed_origins() -> list[str]:
+    """Read ``TODO_ALLOWED_ORIGINS`` fresh on every request.
+
+    Entries are lowercased and stripped of a trailing slash so both
+    ``https://todo.example.com`` and ``todo.example.com`` shapes compare cheaply.
+    """
+    return [
+        item.strip().lower().rstrip("/")
+        for item in os.environ.get(ALLOWED_ORIGINS_ENV_VAR, "").split(",")
+        if item.strip()
+    ]
+
+
+def _origin_is_allowlisted(origin: str, hostname: str) -> bool:
+    parsed = urlsplit(origin)
+    normalized_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    authority = parsed.netloc.lower()
+    for entry in _allowed_origins():
+        if "://" in entry:
+            if entry == normalized_origin:
+                return True
+        elif entry in {hostname, authority}:
+            return True
+    return False
 
 
 def _get_header(scope: Scope, name: bytes) -> str | None:
@@ -90,19 +133,39 @@ def _split_host(authority: str) -> str:
     return candidate.rsplit(":", 1)[0].lower() if ":" in candidate else candidate.lower()
 
 
+def _request_host(scope: Scope) -> str:
+    """Hostname the request claims to have been addressed to.
+
+    Behind a trusted proxy the ``Host`` header often carries the upstream
+    address, so ``TODO_TRUST_PROXY=1`` prefers the first ``X-Forwarded-Host``
+    value (the one added by the outermost proxy the operator controls).
+    """
+    authority = _get_header(scope, _HOST_HEADER) or ""
+    if _env_flag(TRUST_PROXY_ENV_VAR):
+        forwarded = _get_header(scope, _FORWARDED_HOST_HEADER)
+        if forwarded:
+            first = forwarded.split(",")[0].strip()
+            if first:
+                authority = first
+    return _split_host(authority)
+
+
 def _origin_allowed(scope: Scope) -> bool:
     origin = _get_header(scope, _ORIGIN_HEADER)
     if origin is None:
         # No Origin: a non-browser client (curl, the browser's own navigation,
         # the test client). The token / CSRF check below still applies.
         return True
-    if origin.strip().lower() == "null":
+    origin = origin.strip()
+    if origin.lower() == "null":
         # Opaque origin: sandboxed iframe, file:// page, cross-site redirect.
         return False
-    origin_host = (urlsplit(origin.strip()).hostname or "").lower()
+    origin_host = (urlsplit(origin).hostname or "").lower()
     if not origin_host:
         return False
-    if origin_host == _split_host(_get_header(scope, _HOST_HEADER) or ""):
+    if _origin_is_allowlisted(origin, origin_host):
+        return True
+    if origin_host == _request_host(scope):
         return True
     return origin_host in _LOOPBACK_HOSTNAMES
 

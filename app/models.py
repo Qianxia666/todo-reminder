@@ -8,15 +8,23 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .timezone import ensure_beijing
 from .webhook_security import normalize_webhook_url
 
+_HHMM_PATTERN = re.compile(r"^(\d{1,2}):(\d{2})$")
+
 
 def _validate_hhmm(value: str) -> str:
-    if re.fullmatch(r"\d{2}:\d{2}", value) is None:
-        raise ValueError("daily reminder time must be in HH:MM 24h format")
-    try:
-        datetime.strptime(value, "%H:%M")
-    except ValueError as exc:
-        raise ValueError("daily reminder time must be in HH:MM 24h format") from exc
-    return value
+    """Normalize ``H:MM`` / ``HH:MM`` to ``HH:MM`` and reject impossible times.
+
+    Frontends and `datetime-local` style inputs happily produce ``9:00``, so a
+    strict two-digit check would turn a valid 24h time into a 422. Only values
+    that cannot be a time of day are rejected.
+    """
+    match = _HHMM_PATTERN.fullmatch(value.strip())
+    if match is None:
+        raise ValueError("每日提醒时间格式不正确，请使用 HH:MM（24 小时制）")
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour > 23 or minute > 59:
+        raise ValueError("每日提醒时间不合法：小时需在 0-23、分钟需在 0-59 之间")
+    return f"{hour:02d}:{minute:02d}"
 
 
 def _normalize_optional_text(value: object) -> str | None:
@@ -166,6 +174,9 @@ class SettingsUpdate(BaseModel):
     webhook_url: str = Field(..., max_length=500)
     deadline_notice_minutes: int = Field(..., ge=1, le=10080)
     daily_reminder_time: str = Field(...)
+    # 显式清除 Webhook：前端留空表示「保持原值」，所以停用推送必须另有开关，
+    # 不能靠空字符串表达（否则擦掉地址和保持不变会共用同一个请求体）。
+    clear_webhook: bool = Field(False)
 
     @field_validator("daily_reminder_time")
     @classmethod

@@ -133,7 +133,9 @@ class TaskApiTests(unittest.TestCase):
         rescheduled = response.json()
         self.assertFalse(rescheduled["start_notified"])
         self.assertTrue(rescheduled["end_notified"])
-        self.assertIsNone(rescheduled["last_daily_notified"])
+        # 改期不重置 last_daily_notified：每日 claim key 已带日程快照，旧快照
+        # 自然失效；这里保留"今天已推送"的事实，避免同一天重复推送。
+        self.assertEqual(rescheduled["last_daily_notified"], "2026-07-19")
 
     def test_legacy_second_precision_does_not_reset_notifications_on_unrelated_update(self) -> None:
         task = database.create_task(
@@ -240,6 +242,62 @@ class TaskApiTests(unittest.TestCase):
         self.assertEqual(saved.json()["deadline_notice_minutes"], 10)
         self.assertEqual(saved.json()["daily_reminder_time"], "07:30")
 
+    def test_clear_webhook_flag_is_the_explicit_way_to_remove_the_url(self) -> None:
+        hook_id = "11112222-3333-4444-5555-666677778888"
+        body = {
+            "webhook_url": f"https://open.feishu.cn/open-apis/bot/v2/hook/{hook_id}",
+            "deadline_notice_minutes": 30,
+            "daily_reminder_time": "09:00",
+        }
+        self.assertEqual(self.client.post("/api/settings", json=body).status_code, 200)
+
+        cleared = self.client.post(
+            "/api/settings", json={**body, "webhook_url": "", "clear_webhook": True}
+        )
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertEqual(cleared.json()["webhook_url"], "")
+        self.assertFalse(cleared.json()["webhook_configured"])
+        self.assertEqual(database.get_settings()["webhook_url"], "")
+
+    def test_mask_is_only_honoured_when_it_matches_the_stored_url(self) -> None:
+        hook_id = "11112222-3333-4444-5555-666677778888"
+        body = {
+            "webhook_url": f"https://open.feishu.cn/open-apis/bot/v2/hook/{hook_id}",
+            "deadline_notice_minutes": 30,
+            "daily_reminder_time": "09:00",
+        }
+        self.assertEqual(self.client.post("/api/settings", json=body).status_code, 200)
+
+        stale_mask = "https://open.feishu.cn/open-apis/bot/v2/hook/****0000"
+        response = self.client.post("/api/settings", json={**body, "webhook_url": stale_mask})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(database.get_settings()["webhook_url"], body["webhook_url"])
+
+    def test_mask_ignores_query_string(self) -> None:
+        hook = (
+            "https://open.feishu.cn/open-apis/bot/v2/hook/"
+            "11112222-3333-4444-5555-666677778888?sign=abc"
+        )
+        body = {
+            "webhook_url": hook,
+            "deadline_notice_minutes": 30,
+            "daily_reminder_time": "09:00",
+        }
+        created = self.client.post("/api/settings", json=body)
+        self.assertEqual(created.status_code, 200, created.text)
+        # query 不属于 hook token，不能混进末 4 位
+        self.assertEqual(
+            created.json()["webhook_url"],
+            "https://open.feishu.cn/open-apis/bot/v2/hook/****8888",
+        )
+        self.assertNotIn("sign=abc", created.text)
+
+        saved = self.client.post(
+            "/api/settings", json={**body, "webhook_url": created.json()["webhook_url"]}
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(database.get_settings()["webhook_url"], hook)
+
     def test_masked_webhook_without_stored_value_is_rejected(self) -> None:
         response = self.client.post(
             "/api/settings",
@@ -312,7 +370,14 @@ class TaskApiTests(unittest.TestCase):
             "/api/settings",
             json={"webhook_url": "", "deadline_notice_minutes": 30, "daily_reminder_time": "9:00"},
         )
-        self.assertEqual(non_padded_time.status_code, 422)
+        self.assertEqual(non_padded_time.status_code, 200, non_padded_time.text)
+        self.assertEqual(non_padded_time.json()["daily_reminder_time"], "09:00")
+
+        impossible_time = self.client.post(
+            "/api/settings",
+            json={"webhook_url": "", "deadline_notice_minutes": 30, "daily_reminder_time": "24:00"},
+        )
+        self.assertEqual(impossible_time.status_code, 422)
 
     def test_missing_tasks_return_not_found(self) -> None:
         self.assertEqual(

@@ -522,14 +522,14 @@ class ReminderService:
         # Retire everything that fell outside the late-delivery window *before*
         # reading the due list, so a restart (or a long-idle worker) never
         # flushes hours-old reminders to the user.
-        stale_window_seconds = _coerce_positive_int(
-            settings.get("stale_reminder_window_seconds"),
-            default=DEFAULT_STALE_REMINDER_WINDOW_SECONDS,
+        retired = database.expire_stale_notifications(
+            DEFAULT_STALE_REMINDER_WINDOW_SECONDS, now=now
         )
-        retired = database.expire_stale_notifications(stale_window_seconds, now=now)
         if retired:
             logger.info(
-                "Retired %s stale reminder(s) older than %ss", retired, stale_window_seconds
+                "Retired %s stale reminder(s) older than %ss",
+                retired,
+                DEFAULT_STALE_REMINDER_WINDOW_SECONDS,
             )
         tasks = database.list_tasks_for_reminders()
         for task in tasks:
@@ -566,6 +566,11 @@ class ReminderService:
         if not end_at:
             return
         notice_point = end_at - timedelta(minutes=lead_minutes)
+        # 提前提醒窗口不能越过任务开始时间：否则"提前 30 分钟"可能让 10:00 开始、
+        # 10:20 截止的任务在 09:50 就收到截止提醒，早于任务本身。
+        start_at = _parse_datetime(task.get("start_at"))
+        if start_at is not None and start_at > notice_point:
+            notice_point = start_at
         if now < notice_point:
             return
         message = _build_message(

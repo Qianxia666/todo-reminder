@@ -64,6 +64,36 @@ function init() {
     loadTasks(false);
 }
 
+function formatApiErrorDetail(detail) {
+    if (Array.isArray(detail)) {
+        return detail
+            .map((item) => {
+                if (typeof item === "string") return item;
+                if (!item || typeof item !== "object") return String(item ?? "");
+                const path = Array.isArray(item.loc)
+                    ? item.loc.filter((segment) => segment !== "body").join(" / ")
+                    : "";
+                const message = item.msg || item.message || "请求参数不合法";
+                return path ? `${path}：${message}` : message;
+            })
+            .filter(Boolean)
+            .join("；");
+    }
+    if (typeof detail === "string") return detail;
+    if (detail && typeof detail === "object") {
+        return detail.message || detail.error || "请求失败";
+    }
+    return "";
+}
+
+/* 与 app.js 保持同一套解析：后端 4xx/5xx 的 detail 才是用户该看到的原因，
+   直接丢掉它只剩一句泛化的「无法获取任务列表」。 */
+async function readApiErrorMessage(response, fallbackMessage) {
+    const payload = await response.json().catch(() => null);
+    const detail = payload?.detail ?? payload?.message ?? payload?.error;
+    return formatApiErrorDetail(detail) || fallbackMessage;
+}
+
 async function loadTasks(isManual) {
     if (selectors.refresh) {
         selectors.refresh.disabled = true;
@@ -73,7 +103,7 @@ async function loadTasks(isManual) {
     renderTimelineLoading();
     try {
         const response = await apiFetch("/api/tasks");
-        if (!response.ok) throw new Error(text.fetchError);
+        if (!response.ok) throw new Error(await readApiErrorMessage(response, text.fetchError));
         const data = await response.json();
         state.tasks = data.slice().sort(sortByStartDate);
         selectors.count.textContent = state.tasks.length;

@@ -3,6 +3,18 @@
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 修复
+
+- 设置页无法清除 Webhook：`POST /api/settings` 新增 `clear_webhook`，掩码只在等于库内地址的精确掩码时表示「保持原值」（`app/main.py`）。
+- 反向代理改写 `Host` 导致 `/api/*` 全部 403：新增 `TODO_ALLOWED_ORIGINS` 与 `TODO_TRUST_PROXY`（`app/api_auth.py`）。
+- 改期会重置每日提醒状态导致当天重复推送：只有「每日提醒」开关翻转才重置（`app/main.py`）。
+- 每日提醒时间 `9:00` 被 422 拒绝：归一化为 `09:00`，非法值返回中文错误（`app/models.py`）。
+- Webhook 掩码把 query 计入 token 末 4 位：改为按 URL path 取末段（`app/main.py`）。
+- 截止提醒可能早于任务开始时间：提醒点改为 `max(start_at, end_at - lead)`（`app/reminder.py`）。
+- 时间线页失败时吞掉后端 `detail`：复用与主页面一致的错误解析（`static/tasks.js`）。
+
 ## [1.0.0] - 2026-12-11
 
 首个公开发布版本。此前的内部迭代（OpenAPI `version` 标记为 `0.4.0`）已合并进本版本，
