@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from . import database
+from .models import MAX_DEADLINE_NOTICE_MINUTES
 from .timezone import BEIJING_TZ, ensure_beijing, now_in_beijing
 from .webhook_security import normalize_webhook_url
 
@@ -574,8 +575,11 @@ class ReminderService:
     def run_once(self) -> None:
         settings = database.get_settings()
         webhook = settings.get("webhook_url", "").strip()
-        deadline_notice_minutes = _coerce_positive_int(
-            settings.get("deadline_notice_minutes"), default=30
+        # 调度侧与 /api/settings 共用同一上限：库里的历史脏值（如 10**18）
+        # 若原样传给 timedelta 会抛 OverflowError，该任务的截止提醒将永久失败。
+        deadline_notice_minutes = min(
+            _coerce_positive_int(settings.get("deadline_notice_minutes"), default=30),
+            MAX_DEADLINE_NOTICE_MINUTES,
         )
         reminder_time = _parse_hhmm(settings.get("daily_reminder_time")) or dtime(
             hour=9, tzinfo=BEIJING_TZ

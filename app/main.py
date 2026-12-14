@@ -18,6 +18,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from . import database
 from .api_auth import ApiAuthMiddleware
 from .models import (
+    MAX_DEADLINE_NOTICE_MINUTES,
     Settings,
     SettingsUpdate,
     Task,
@@ -411,7 +412,7 @@ def _settings_view(settings: Mapping[str, Any]) -> Settings:
         minutes = int(settings["deadline_notice_minutes"])
     except (KeyError, TypeError, ValueError):
         minutes = 30
-    if not 1 <= minutes <= 10080:
+    if not 1 <= minutes <= MAX_DEADLINE_NOTICE_MINUTES:
         minutes = 30
 
     time_text = str(settings["daily_reminder_time"] or "09:00")

@@ -10,6 +10,10 @@ from .webhook_security import normalize_webhook_url
 
 _HHMM_PATTERN = re.compile(r"^(\d{1,2}):(\d{2})$")
 
+# 提前提醒量的上限（7 天）：接口校验与调度侧必须共用同一口径，
+# 否则库里的脏值会让调度层的 timedelta 溢出，任务截止提醒永久失败。
+MAX_DEADLINE_NOTICE_MINUTES = 10080
+
 
 def _validate_hhmm(value: str) -> str:
     """Normalize ``H:MM`` / ``HH:MM`` to ``HH:MM`` and reject impossible times.
@@ -162,7 +166,7 @@ class Settings(BaseModel):
     # webhook_url 是飞书机器人的访问凭据（hook token 等同密码），HTTP 响应里
     # 一律是掩码；webhook_configured 才是给前端判断"是否已配置"的权威信号。
     webhook_url: str = Field("", max_length=500)
-    deadline_notice_minutes: int = Field(30, ge=1, le=10080)
+    deadline_notice_minutes: int = Field(30, ge=1, le=MAX_DEADLINE_NOTICE_MINUTES)
     daily_reminder_time: str = Field("09:00")
     webhook_configured: bool = Field(False)
 
@@ -180,7 +184,7 @@ class SettingsUpdate(BaseModel):
     # 在 pydantic 阶段会被判非法，导致整页设置因一个回传字段而 422。
     # 掩码 / 清除语义由 app/main.py 端点解析完毕后，再校验真正要写库的值。
     webhook_url: str = Field(..., max_length=500)
-    deadline_notice_minutes: int = Field(..., ge=1, le=10080)
+    deadline_notice_minutes: int = Field(..., ge=1, le=MAX_DEADLINE_NOTICE_MINUTES)
     daily_reminder_time: str = Field(...)
     # 显式清除 Webhook：前端留空表示「保持原值」，所以停用推送必须另有开关，
     # 不能靠空字符串表达（否则擦掉地址和保持不变会共用同一个请求体）。
