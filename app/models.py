@@ -10,9 +10,22 @@ from .webhook_security import normalize_webhook_url
 
 _HHMM_PATTERN = re.compile(r"^(\d{1,2}):(\d{2})$")
 
-# 提前提醒量的上限（7 天）：接口校验与调度侧必须共用同一口径，
-# 否则库里的脏值会让调度层的 timedelta 溢出，任务截止提醒永久失败。
+# 提前提醒量：接口校验、设置页回显与调度侧必须共用同一口径，否则库里的脏值
+# （如 10**18）会让调度层的 timedelta 溢出，任务截止提醒永久失败。非法值与越界
+# 值统一回落到默认 30 分钟，设置页显示的也就是调度实际采用的值。
+DEFAULT_DEADLINE_NOTICE_MINUTES = 30
 MAX_DEADLINE_NOTICE_MINUTES = 10080
+
+
+def coerce_deadline_notice_minutes(value: object) -> int:
+    """Normalize a stored lead time to the range accepted by the API."""
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_DEADLINE_NOTICE_MINUTES
+    if not 1 <= minutes <= MAX_DEADLINE_NOTICE_MINUTES:
+        return DEFAULT_DEADLINE_NOTICE_MINUTES
+    return minutes
 
 
 def _validate_hhmm(value: str) -> str:

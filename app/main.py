@@ -18,7 +18,6 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from . import database
 from .api_auth import ApiAuthMiddleware
 from .models import (
-    MAX_DEADLINE_NOTICE_MINUTES,
     Settings,
     SettingsUpdate,
     Task,
@@ -26,6 +25,7 @@ from .models import (
     TaskUpdate,
     WebhookTestRequest,
     _validate_hhmm,
+    coerce_deadline_notice_minutes,
 )
 from .reminder import ReminderService
 from .timezone import BEIJING_TZ, ensure_beijing
@@ -407,13 +407,9 @@ def _stored_webhook_url() -> str:
 def _settings_view(settings: Mapping[str, Any]) -> Settings:
     stored = str(settings.get("webhook_url") or "")
     # 库里可能有历史/手工写入的非法值：webhook_url 已在 mask 里兜底，这里把
-    # 另外两个字段也归一化，避免一条脏数据让整个设置页 500 且无法自救。
-    try:
-        minutes = int(settings["deadline_notice_minutes"])
-    except (KeyError, TypeError, ValueError):
-        minutes = 30
-    if not 1 <= minutes <= MAX_DEADLINE_NOTICE_MINUTES:
-        minutes = 30
+    # 另外两个字段也归一化，避免一条脏数据让整个设置页 500 且无法自救。提前量
+    # 与调度侧共用同一函数，保证页面显示的就是实际会生效的值。
+    minutes = coerce_deadline_notice_minutes(settings.get("deadline_notice_minutes"))
 
     time_text = str(settings["daily_reminder_time"] or "09:00")
     try:

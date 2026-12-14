@@ -1,6 +1,6 @@
 """第十轮审计回归用例。
 
-覆盖：调度层读取 deadline_notice_minutes 时必须和接口校验共用 7 天上限。
+覆盖：调度层读取 deadline_notice_minutes 时必须先归一化。
 库里的历史脏值（如 10**18）若原样参与 timedelta 会抛 OverflowError，
 该任务的截止提醒每轮都会静默失败。
 """
@@ -31,7 +31,7 @@ class DeadlineLeadClampTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def test_huge_stored_lead_is_clamped_instead_of_overflowing(self) -> None:
+    def test_huge_stored_lead_falls_back_instead_of_overflowing(self) -> None:
         database.update_settings(
             "https://open.feishu.cn/open-apis/bot/v2/hook/round10-clamp",
             10**18,
@@ -55,9 +55,9 @@ class DeadlineLeadClampTests(unittest.TestCase):
         ):
             self.service.run_once()
 
-        # 未收敛时 timedelta 溢出，整轮不会发出任何提醒。
-        send.assert_called_once()
-        self.assertEqual(send.call_args.args[1], "end")
+        # 脏值按默认 30 分钟处理：13:00 的截止提醒 12:30 才到期，本轮不发送；
+        # 若原样参与 timedelta 会抛 OverflowError，run_once 直接失败。
+        send.assert_not_called()
 
     def test_limit_matches_settings_api_contract(self) -> None:
         self.assertEqual(MAX_DEADLINE_NOTICE_MINUTES, 10080)

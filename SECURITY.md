@@ -43,7 +43,8 @@
   `localStorage`（`static/api_client.js`）。
 - **本地模式**（未设置该变量）：只要求同源 CSRF 双提交。页面响应下发
   `todo_csrf` cookie（`SameSite=Strict`，https 下加 `Secure`，`app/api_auth.py`），
-  值为每次 HTML 页面响应随机生成的一次性 nonce；前端把它的值回填到 `X-CSRF-Token` 头
+  值为首次访问 HTML 页面时随机生成的 nonce，同一浏览器会话内复用，清除
+  `todo_csrf` cookie 后重新生成；前端把它的值回填到 `X-CSRF-Token` 头
   （`static/api_client.js`），服务端只比较 cookie 与请求头是否一致，不一致返回 `403`。
   这条 cookie **故意不加 `HttpOnly`**：双提交校验本身就要让 JS 读到它；
   它只用于请求校验、不携带任何身份信息，服务端也不保存任何进程级秘密。

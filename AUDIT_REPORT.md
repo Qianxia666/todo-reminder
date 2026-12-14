@@ -2,7 +2,7 @@
 
 ## 结论
 
-本项目已完成三轮逐文件代码审计，并对后端 Python、SQLite 事务/迁移、提醒并发去重、Webhook 网络边界、FastAPI API、前端 HTML/JavaScript/CSS、Docker 配置与测试代码进行了实际运行验证。第三轮针对旧数据兼容、设置接口健壮性、Webhook 协议异常、后台线程生命周期和前端文案一致性做了补强。
+本报告记录第三轮逐文件代码审计（第四轮起的修复与验证见 `CHANGELOG.md`），并对后端 Python、SQLite 事务/迁移、提醒并发去重、Webhook 网络边界、FastAPI API、前端 HTML/JavaScript/CSS、Docker 配置与测试代码进行了实际运行验证。第三轮针对旧数据兼容、设置接口健壮性、Webhook 协议异常、后台线程生命周期和前端文案一致性做了补强。
 
 ## 第三轮新增修复
 
@@ -39,7 +39,7 @@
 
 ## 回归测试
 
-当前自动化测试总数：**45 项**，全部通过。新增覆盖包括：
+当前自动化测试总数以 `tests/` 中的实际用例为准（随审计轮次持续增长），全部通过。新增覆盖包括：
 
 - 并发局部任务修改不丢更新；
 - 未来 schema version 拒绝误降级；
@@ -67,7 +67,7 @@
 
 第三轮交付前完整验证结果：
 
-- `python -m unittest discover -s tests -v`：**45/45 通过**。
+- `python -m unittest discover -s tests -v`：全部通过（用例数随轮次增长，以实际输出为准）。
 - `python -m compileall -q app tests`：通过。
 - `node --check static/app.js`、`node --check static/tasks.js`：通过。
 - HTML 重复 ID、`getElementById` 引用、`label for`、`aria-describedby` 检查：通过。
