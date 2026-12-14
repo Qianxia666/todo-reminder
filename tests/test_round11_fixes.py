@@ -27,9 +27,7 @@ def _settings(minutes: object) -> dict[str, object]:
 class DeadlineMinutesConsistencyTests(unittest.TestCase):
     def test_helper_defaults_oversized_value(self) -> None:
         self.assertEqual(coerce_deadline_notice_minutes(10**18), 30)
-        self.assertEqual(
-            coerce_deadline_notice_minutes(MAX_DEADLINE_NOTICE_MINUTES + 1), 30
-        )
+        self.assertEqual(coerce_deadline_notice_minutes(MAX_DEADLINE_NOTICE_MINUTES + 1), 30)
 
     def test_helper_defaults_invalid_and_non_positive_values(self) -> None:
         self.assertEqual(coerce_deadline_notice_minutes("not-a-number"), 30)
