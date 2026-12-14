@@ -183,9 +183,11 @@ function renderTimelineItem(task) {
     const description = task.description
         ? `<p class="timeline-description">${escapeHtml(task.description)}</p>`
         : "";
-    const startBadge = task.start_notified
-        ? `<span class="badge success">${text.startSent}</span>`
-        : `<span class="badge pending">${text.startPending}</span>`;
+    const startBadge = task.start_all_day
+        ? `<span class="badge muted">\u5168\u5929\u4efb\u52a1\u4e0d\u63a8\u9001\u5f00\u59cb\u63d0\u9192</span>`
+        : task.start_notified
+          ? `<span class="badge success">${text.startSent}</span>`
+          : `<span class="badge pending">${text.startPending}</span>`;
     const endBadge = task.end_at
         ? task.end_notified
             ? `<span class="badge success">${text.endSent}</span>`

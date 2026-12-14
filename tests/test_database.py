@@ -279,6 +279,24 @@ class NotificationClaimTests(unittest.TestCase):
             after_end_minute = database.list_tasks_for_reminders()
         self.assertNotIn(task_id, {int(item["id"]) for item in after_end_minute})
 
+    def test_all_day_task_is_not_polled_for_start_reminder(self) -> None:
+        # 全天任务不发开始提醒；start_notified 永远是 0，若不排除就会每轮
+        # 被 list_tasks_for_reminders 重复取出，且前端永远显示“等待开始提醒”。
+        task = database.create_task(
+            {
+                "title": "All-day without end",
+                "description": None,
+                "start_at": "2026-07-19T00:00:00+08:00",
+                "start_all_day": 1,
+                "end_at": None,
+                "end_all_day": 0,
+                "daily_reminder": 0,
+            }
+        )
+
+        polled = {int(item["id"]) for item in database.list_tasks_for_reminders()}
+        self.assertNotIn(int(task["id"]), polled)
+
     def test_rejects_database_from_newer_schema_version(self) -> None:
         conn = sqlite3.connect(database.DB_PATH)
         try:

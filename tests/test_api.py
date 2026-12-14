@@ -347,6 +347,14 @@ class TaskApiTests(unittest.TestCase):
         self.assertEqual(database.get_settings()["webhook_url"], "https://open.feishu.cn")
         self.assertEqual(database.get_settings()["deadline_notice_minutes"], 20)
 
+    def test_legacy_http_mask_is_accepted_by_test_request_model(self) -> None:
+        # “测试已保存的地址”会回传 GET 下发的掩码；旧库的 http:// 掩码不能
+        # 在 pydantic 阶段被判 422，否则端点里的掩码解析分支永远走不到。
+        from app.models import WebhookTestRequest
+
+        masked = "http://open.feishu.cn/open-apis/bot/v2/hook/****abcd"
+        self.assertEqual(WebhookTestRequest(webhook_url=masked).webhook_url, masked)
+
     def test_clear_webhook_conflicts_with_a_non_empty_url(self) -> None:
         hook_id = "11112222-3333-4444-5555-666677778888"
         body = {

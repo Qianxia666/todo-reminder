@@ -160,7 +160,9 @@ function getErrorMessage(error, fallbackMessage) {
 
 function updateOverviewMetrics() {
     if (!selectors.metricTotalTasks) return;
-    const pendingStartCount = state.tasks.filter((task) => !task.start_notified).length;
+    const pendingStartCount = state.tasks.filter(
+        (task) => !task.start_notified && !task.start_all_day,
+    ).length;
     const pendingEndCount = state.tasks.filter((task) => task.end_at && !task.end_notified).length;
     const webhookConfigured = Boolean(
         state.settings.webhook_configured || state.settings.webhook_url?.trim(),
@@ -320,9 +322,11 @@ function renderTasks() {
 
 
 function renderBadges(task) {
-    const start = task.start_notified
-        ? `<span class="badge success">${uiText.badges.startDone}</span>`
-        : `<span class="badge pending">${uiText.badges.startPending}</span>`;
+    const start = task.start_all_day
+        ? `<span class="badge muted">全天任务不推送开始提醒</span>`
+        : task.start_notified
+          ? `<span class="badge success">${uiText.badges.startDone}</span>`
+          : `<span class="badge pending">${uiText.badges.startPending}</span>`;
     let end = `<span class="badge muted">${uiText.badges.endMissing}</span>`;
     if (task.end_at) {
         end = task.end_notified

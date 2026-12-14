@@ -129,7 +129,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 | `TODO_WEBHOOK_FAILURE_THRESHOLD` | `3` | 连续多少条推送彻底失败后触发熔断，最小 `1`。 |
 | `TODO_WEBHOOK_QUIET_WINDOW_SECONDS` | `900` | 熔断后的静默时长（秒）；`0` 表示不静默。 |
 
-`docker-compose.yml` 只显式传递 `TZ`、`TODO_API_TOKEN`、`TODO_FEISHU_WEBHOOK_SECRET`、`TODO_ALLOWED_WEBHOOK_HOSTS` 四个变量。要覆盖重试、存储或其余白名单开关，需要把它们补进 compose 的 `environment`：
+`docker-compose.yml` 已显式传递 `.env.example` 中的运行期变量（鉴权、来源白名单、Webhook 白名单/开关、重试与存储超时）；`TODO_DB_PATH` 由命名卷 `todo_data` 覆盖，不在透传之列。需要新增自定义变量时，仍要补进 compose 的 `environment`：
 
 ```yaml
 environment:
@@ -229,7 +229,7 @@ todo-reminder/
 
 **在 `.env` 里改了 `TODO_WEBHOOK_RETRY_*`，Docker 里没生效？**
 
-`docker-compose.yml` 只把 4 个变量传给容器，其余变量不会自动透传。把需要的变量补进 `environment` 后执行 `docker compose up -d`。直接跑 Python 时应用也不会读取 `.env`，需要用 `export` 或 `set -a; . ./.env; set +a`。
+`docker-compose.yml` 已透传 `.env.example` 里的运行期变量；如果你新增了自定义变量，仍需补进 `environment` 后执行 `docker compose up -d`。直接跑 Python 时应用也不会读取 `.env`，需要用 `export` 或 `set -a; . ./.env; set +a`。
 
 **飞书返回 200，但群里没有消息？**
 
@@ -375,7 +375,7 @@ The application does not read `.env` itself (there is no `python-dotenv`). `dock
 | `TODO_WEBHOOK_FAILURE_THRESHOLD` | `3` | Consecutive exhausted deliveries that trip the breaker, minimum `1`. |
 | `TODO_WEBHOOK_QUIET_WINDOW_SECONDS` | `900` | Breaker quiet window in seconds; `0` disables muting. |
 
-`docker-compose.yml` forwards only `TZ`, `TODO_API_TOKEN`, `TODO_FEISHU_WEBHOOK_SECRET` and `TODO_ALLOWED_WEBHOOK_HOSTS`. Add any other variable to `environment` yourself:
+`docker-compose.yml` forwards the runtime variables listed in `.env.example` (auth, origin allowlist, webhook hosts/switches, retry and storage timeouts); `TODO_DB_PATH` is overridden by the `todo_data` volume and is not forwarded. Add any custom variable to `environment` yourself:
 
 ```yaml
 environment:
@@ -475,7 +475,7 @@ todo-reminder/
 
 **I changed `TODO_WEBHOOK_RETRY_*` in `.env` but Docker ignores it.**
 
-`docker-compose.yml` forwards only four variables; everything else must be added to `environment` before `docker compose up -d`. A plain Python run does not read `.env` either — export the variables or use `set -a; . ./.env; set +a`.
+`docker-compose.yml` forwards the runtime variables from `.env.example`; any custom variable you add still has to be listed in `environment` before `docker compose up -d`. A plain Python run does not read `.env` either — export the variables or use `set -a; . ./.env; set +a`.
 
 **Feishu returns 200 but no message arrives.**
 

@@ -65,6 +65,17 @@ class AppTestCase(unittest.TestCase):
 
 
 class LocalModeAuthTests(AppTestCase):
+    def test_malformed_origin_is_rejected_with_403_not_500(self) -> None:
+        # urlsplit("http://[") 抛 ValueError；守卫必须 fail-closed 返回 403，
+        # 不能把未鉴权请求变成 500（还会打异常栈）。
+        client = self.primed_client()
+        response = client.post(
+            "/api/tasks",
+            json={},
+            headers={"Origin": "http://["},
+        )
+        self.assertEqual(response.status_code, 403, response.text)
+
     def test_pages_are_readable_anonymously_and_issue_the_nonce(self) -> None:
         client = self.make_client()
         first = client.get("/")

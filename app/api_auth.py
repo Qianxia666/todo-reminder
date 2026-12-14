@@ -96,7 +96,10 @@ def _allowed_origins() -> list[str]:
 
 
 def _origin_is_allowlisted(origin: str, hostname: str) -> bool:
-    parsed = urlsplit(origin)
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
     normalized_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
     authority = parsed.netloc.lower()
     for entry in _allowed_origins():
@@ -146,7 +149,11 @@ def _origin_allowed(scope: Scope) -> bool:
     if origin.lower() == "null":
         # Opaque origin: sandboxed iframe, file:// page, cross-site redirect.
         return False
-    origin_host = (urlsplit(origin).hostname or "").lower()
+    try:
+        origin_host = (urlsplit(origin).hostname or "").lower()
+    except ValueError:
+        # 畸形 Origin（如 "http://["）应 fail-closed 返回 403，而不是 500。
+        return False
     if not origin_host:
         return False
     if _origin_is_allowlisted(origin, origin_host):
@@ -287,7 +294,7 @@ class ApiAuthMiddleware:
         ``text/html`` responses qualify (404 pages, JSON and static assets are
         excluded), which is what keeps the cookie scoped to real documents.
         """
-        already_set = _cookie_value(scope, CSRF_COOKIE) is not None
+        already_set = bool(_cookie_value(scope, CSRF_COOKIE))
 
         async def send_with_cookie(message: Message) -> None:
             if (

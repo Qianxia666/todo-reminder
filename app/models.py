@@ -196,4 +196,9 @@ class WebhookTestRequest(BaseModel):
     @field_validator("webhook_url")
     @classmethod
     def _validate_webhook_url(cls, value: str) -> str:
+        # 前端可能把 GET 下发的掩码原样回传（“测试已保存的地址”）。掩码不是
+        # 真实 URL，必须留给端点先解析出库内地址再校验，否则旧库里的 http
+        # 地址会在 pydantic 阶段被拒成 422，端点里的掩码分支永远走不到。
+        if "****" in value:
+            return value
         return normalize_webhook_url(value, allow_blank=False)

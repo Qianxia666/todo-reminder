@@ -220,7 +220,7 @@ def list_tasks_for_reminders() -> list[dict[str, Any]]:
             """
             SELECT *
             FROM tasks
-            WHERE start_notified = 0
+            WHERE (start_notified = 0 AND start_all_day = 0)
                OR (end_notified = 0 AND end_at IS NOT NULL)
                OR (daily_reminder = 1 AND (end_at IS NULL OR end_at >= ?))
             ORDER BY start_at, COALESCE(end_at, start_at), id
