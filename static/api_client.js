@@ -79,7 +79,12 @@ export async function apiFetch(input, init) {
             openGate("此部署已开启接口鉴权，请粘贴访问令牌后重试。");
         }
     } else if (response.status === 403) {
-        openGate("令牌无效或已撤销，请重新粘贴访问令牌。");
+        const detail = await readErrorDetail(response);
+        if (detail.includes("csrf")) {
+            openGate("页面凭证已失效，请刷新页面（F5）后重试。");
+        } else {
+            openGate("令牌无效或已撤销，请重新粘贴访问令牌。");
+        }
     }
     return response;
 }

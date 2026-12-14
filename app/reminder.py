@@ -574,8 +574,6 @@ class ReminderService:
         reminder_time = _parse_hhmm(settings.get("daily_reminder_time")) or dtime(
             hour=9, tzinfo=BEIJING_TZ
         )
-        if not webhook:
-            return
 
         # Breaker open: no HTTP at all this cycle. Reminders stay un-notified in
         # the DB, so they are delivered once the quiet window expires.
@@ -586,7 +584,9 @@ class ReminderService:
         now = now_in_beijing()
         # Retire everything that fell outside the late-delivery window *before*
         # reading the due list, so a restart (or a long-idle worker) never
-        # flushes hours-old reminders to the user.
+        # flushes hours-old reminders to the user. 未配置 webhook 时同样要执行：
+        # 否则默认部署下任务列表会永远停在「等待开始提醒」，与
+        # *_skipped 的「已过期未发送」语义矛盾。
         retired = database.expire_stale_notifications(
             DEFAULT_STALE_REMINDER_WINDOW_SECONDS, now=now
         )
@@ -596,6 +596,10 @@ class ReminderService:
                 retired,
                 DEFAULT_STALE_REMINDER_WINDOW_SECONDS,
             )
+
+        if not webhook:
+            return
+
         tasks = database.list_tasks_for_reminders()
         for task in tasks:
             try:

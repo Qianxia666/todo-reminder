@@ -487,9 +487,11 @@ def _daily_notification_is_pending(row: sqlite3.Row, notification_key: str) -> b
             return False
         _, daily_date, start_at, start_all_day, end_at, end_all_day = parts
         if (
-            row["start_at"] != start_at
+            # 与 start/end 的 claim 一致按分钟精度比较：历史秒级行被 API
+            # 归一化后，原始字符串比较会让进行中的 daily claim 被判失效。
+            _schedule_point(row["start_at"]) != _schedule_point(start_at)
             or bool(row["start_all_day"]) != (start_all_day == "1")
-            or (row["end_at"] or "") != end_at
+            or _schedule_point(row["end_at"]) != _schedule_point(end_at)
             or bool(row["end_all_day"]) != (end_all_day == "1")
         ):
             return False

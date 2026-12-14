@@ -370,8 +370,19 @@ def mask_webhook_url(url: str) -> str:
         return WEBHOOK_URL_MASK_MARKER
     suffix = token[-4:] if len(token) > 8 else ""
     masked_path = f"{head}/{WEBHOOK_URL_MASK_MARKER}{suffix}"
-    if parsed.scheme and parsed.netloc:
-        return f"{parsed.scheme}://{parsed.netloc}{masked_path}"
+    if parsed.scheme and parsed.hostname:
+        # 只按 scheme://host[:port] 重建：历史行可能带 userinfo（内嵌凭据的写入
+        # 校验是后来才加的），原样回显 netloc 会把凭据重新发给浏览器。
+        host = parsed.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port:
+            host = f"{host}:{port}"
+        return f"{parsed.scheme}://{host}{masked_path}"
     return masked_path
 
 
