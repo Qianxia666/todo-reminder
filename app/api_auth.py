@@ -32,9 +32,9 @@ different ports behind a proxy.
 A reverse proxy that rewrites ``Host`` to its upstream address would otherwise
 make every same-origin ``/api/*`` call look cross-origin. ``TODO_ALLOWED_ORIGINS``
 therefore accepts a comma-separated allow-list (``scheme://host[:port]`` or a bare
-host), and ``TODO_TRUST_PROXY=1`` lets the first ``X-Forwarded-Host`` value stand
-in for ``Host``. Both are opt-in: with neither set, only the ``Host`` value and
-loopback origins are accepted.
+host). It is the *only* way to widen the check: forwarded-host headers are
+attacker-controlled, so trusting ``X-Forwarded-Host`` would let any caller
+self-certify its own ``Origin`` and bypass this guard entirely.
 
 Neither mode authenticates a *person*: there is no user table, no session and no
 password. That is the documented single-operator design; the threat closed here
@@ -58,8 +58,6 @@ AUTH_ENV_VAR = "TODO_API_TOKEN"
 #: Comma-separated extra origins honoured on top of ``Host``/loopback, either
 #: ``scheme://host[:port]`` or a bare host. Empty (the default) means "no extra".
 ALLOWED_ORIGINS_ENV_VAR = "TODO_ALLOWED_ORIGINS"
-#: Set to ``1`` when a trusted reverse proxy sets ``X-Forwarded-Host``.
-TRUST_PROXY_ENV_VAR = "TODO_TRUST_PROXY"
 #: Double-submit cookie handed to the browser by the two HTML pages.
 CSRF_COOKIE = "todo_csrf"
 #: Header the frontend / scripts must echo the cookie value in.
@@ -67,7 +65,6 @@ CSRF_HEADER = b"x-csrf-token"
 
 _ORIGIN_HEADER = b"origin"
 _HOST_HEADER = b"host"
-_FORWARDED_HOST_HEADER = b"x-forwarded-host"
 _COOKIE_HEADER = b"cookie"
 _AUTHORIZATION_HEADER = b"authorization"
 _API_TOKEN_HEADER = b"x-api-token"
@@ -83,10 +80,6 @@ def _read_env_token() -> str:
     lets an operator rotate the token with a restart rather than a code change.
     """
     return os.environ.get(AUTH_ENV_VAR, "").strip()
-
-
-def _env_flag(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _allowed_origins() -> list[str]:
@@ -136,18 +129,11 @@ def _split_host(authority: str) -> str:
 def _request_host(scope: Scope) -> str:
     """Hostname the request claims to have been addressed to.
 
-    Behind a trusted proxy the ``Host`` header often carries the upstream
-    address, so ``TODO_TRUST_PROXY=1`` prefers the first ``X-Forwarded-Host``
-    value (the one added by the outermost proxy the operator controls).
+    Only the ``Host`` header counts. A reverse proxy that rewrites it has to be
+    covered by ``TODO_ALLOWED_ORIGINS`` instead, because ``X-Forwarded-Host``
+    is supplied by the caller and can never be treated as proof of origin.
     """
-    authority = _get_header(scope, _HOST_HEADER) or ""
-    if _env_flag(TRUST_PROXY_ENV_VAR):
-        forwarded = _get_header(scope, _FORWARDED_HOST_HEADER)
-        if forwarded:
-            first = forwarded.split(",")[0].strip()
-            if first:
-                authority = first
-    return _split_host(authority)
+    return _split_host(_get_header(scope, _HOST_HEADER) or "")
 
 
 def _origin_allowed(scope: Scope) -> bool:
@@ -224,6 +210,13 @@ async def _send_problem(
     await send({"type": "http.response.body", "body": payload, "more_body": False})
 
 
+def _is_html_response(message: Message) -> bool:
+    for name, value in message.get("headers", ()):
+        if name.lower() == b"content-type":
+            return value.decode("latin-1").lower().startswith("text/html")
+    return False
+
+
 class ApiAuthMiddleware:
     """Guard every ``/api/*`` request; hand the CSRF cookie to the HTML pages."""
 
@@ -232,13 +225,9 @@ class ApiAuthMiddleware:
         app: ASGIApp,
         *,
         token_provider: Callable[[], str] | None = None,
-        csrf_value: str | None = None,
     ) -> None:
         self.app = app
         self._token_provider = token_provider or _read_env_token
-        # One value per process: a restart invalidates outstanding cookies, which
-        # is the correct blast radius for a CSRF nonce.
-        self._csrf_value = csrf_value or secrets.token_urlsafe(32)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -290,18 +279,26 @@ class ApiAuthMiddleware:
         return None
 
     def _page_send(self, scope: Scope, send: Send) -> Send:
-        """Wrap ``send`` so an HTML page without the cookie gets it on the way out."""
-        already_set = _cookie_value(scope, CSRF_COOKIE) == self._csrf_value
+        """Wrap ``send`` so an HTML page without the cookie gets a fresh nonce.
+
+        The nonce is *not* remembered server-side: double-submit only compares the
+        cookie against the echoed header, so a per-response random value gives a
+        browser that already holds one no reason to receive a new one. Only
+        ``text/html`` responses qualify (404 pages, JSON and static assets are
+        excluded), which is what keeps the cookie scoped to real documents.
+        """
+        already_set = _cookie_value(scope, CSRF_COOKIE) is not None
 
         async def send_with_cookie(message: Message) -> None:
             if (
                 not already_set
                 and message["type"] == "http.response.start"
                 and message["status"] < 400
+                and _is_html_response(message)
             ):
                 message["headers"] = [
                     *message.get("headers", []),
-                    _csrf_cookie_header(scope, self._csrf_value),
+                    _csrf_cookie_header(scope, secrets.token_urlsafe(32)),
                 ]
             await send(message)
 

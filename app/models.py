@@ -171,6 +171,10 @@ class Settings(BaseModel):
 class SettingsUpdate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
+    # 这里刻意不做 URL 校验：GET /api/settings 回给前端的是掩码，旧库里可能存着
+    # http:// 地址或缺少 path 的地址，它们的掩码（如 http://host/****、****）
+    # 在 pydantic 阶段会被判非法，导致整页设置因一个回传字段而 422。
+    # 掩码 / 清除语义由 app/main.py 端点解析完毕后，再校验真正要写库的值。
     webhook_url: str = Field(..., max_length=500)
     deadline_notice_minutes: int = Field(..., ge=1, le=10080)
     daily_reminder_time: str = Field(...)
@@ -182,11 +186,6 @@ class SettingsUpdate(BaseModel):
     @classmethod
     def _validate_time(cls, value: str) -> str:
         return _validate_hhmm(value)
-
-    @field_validator("webhook_url")
-    @classmethod
-    def _validate_webhook_url(cls, value: str) -> str:
-        return normalize_webhook_url(value, allow_blank=True)
 
 
 class WebhookTestRequest(BaseModel):

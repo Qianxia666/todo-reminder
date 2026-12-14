@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from datetime import time as dtime
 from http.client import HTTPException as HTTPProtocolException
 from threading import Event, Lock, Thread
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -81,10 +81,26 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 
 _WEBHOOK_OPENER = build_opener(_NoRedirectHandler())
 MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024
-# /api/settings/test 会把 detail 原样回给调用方（HTTP 400 响应体）。传输层异常
-# 的 str(exc) 里常含代理地址、DNS 服务器、errno 等内部拓扑，故对外只回固定文案，
-# 真实异常只写服务端日志。
+# 失败 detail 会经 /api/settings/test 回到调用方。传输层异常的 str(exc) 里常含
+# 代理地址、DNS 服务器、errno 等内部拓扑，故对外只回固定文案，真实异常只写
+# 服务端日志。
 WEBHOOK_UNREACHABLE_MESSAGE = "无法连接 Webhook，请检查网络或 Webhook 地址后重试"
+
+# 失败归类，供 HTTP 层选择状态码：config / business -> 400，timeout -> 504，
+# transport / upstream -> 502。
+WebhookFailure = Literal["config", "timeout", "transport", "upstream", "business"]
+
+
+@dataclass(frozen=True)
+class WebhookDelivery:
+    """一次投递的结果，附带失败阶段以便上层映射 HTTP 状态码。"""
+
+    success: bool
+    detail: str
+    failure: WebhookFailure | None = None
+
+    def as_tuple(self) -> tuple[bool, str]:
+        return self.success, self.detail
 
 
 def _open_webhook_request(request: Request):
@@ -134,10 +150,10 @@ def _build_webhook_payload(message: str, *, timestamp: int | None = None) -> dic
     return payload
 
 
-def _post_webhook_text(webhook: str, message: str) -> tuple[bool, str]:
+def _deliver_webhook_text(webhook: str, message: str) -> WebhookDelivery:
     validated_webhook = _validated_webhook_url(webhook)
     if not validated_webhook:
-        return False, "Webhook 地址不符合安全策略"
+        return WebhookDelivery(False, "Webhook 地址不符合安全策略", "config")
 
     # S310 关注的 file:/自定义 scheme 面在这里被两道门挡住：
     #   1) normalize_webhook_url 只放行 https（显式开启 TODO_ALLOW_INSECURE_WEBHOOK_HTTP
@@ -146,7 +162,7 @@ def _post_webhook_text(webhook: str, message: str) -> tuple[bool, str]:
     #      在本函数内即可自证，不必依赖跨模块推理。
     if urlparse(validated_webhook).scheme not in {"http", "https"}:
         logger.warning("Refusing webhook with non-http(s) scheme")
-        return False, "Webhook 地址必须是 http(s) 地址"
+        return WebhookDelivery(False, "Webhook 地址必须是 http(s) 地址", "config")
 
     payload = _build_webhook_payload(message)
     request_body = json.dumps(payload).encode("utf-8")
@@ -159,7 +175,7 @@ def _post_webhook_text(webhook: str, message: str) -> tuple[bool, str]:
         )
     except ValueError:
         logger.warning("Invalid webhook URL configured")
-        return False, "Webhook 地址必须是有效的 http(s) 地址"
+        return WebhookDelivery(False, "Webhook 地址必须是有效的 http(s) 地址", "config")
 
     status_code = 0
     response_text = ""
@@ -169,7 +185,7 @@ def _post_webhook_text(webhook: str, message: str) -> tuple[bool, str]:
             response_bytes = response.read(MAX_WEBHOOK_RESPONSE_BYTES + 1)
             if len(response_bytes) > MAX_WEBHOOK_RESPONSE_BYTES:
                 logger.warning("Webhook response exceeded %s bytes", MAX_WEBHOOK_RESPONSE_BYTES)
-                return False, "Webhook 返回内容过大"
+                return WebhookDelivery(False, "Webhook 返回内容过大", "upstream")
             encoding = response.headers.get_content_charset("utf-8")
             response_text = response_bytes.decode(encoding, errors="replace")
     except HTTPError as exc:
@@ -181,13 +197,17 @@ def _post_webhook_text(webhook: str, message: str) -> tuple[bool, str]:
             response_text = response_bytes.decode("utf-8", errors="replace")
         detail = f"Feishu webhook responded with {status_code}"
         logger.warning("%s: %s", detail, response_text[:200])
-        return False, detail
+        return WebhookDelivery(False, detail, "upstream")
     except (URLError, OSError, HTTPProtocolException) as exc:
         # 传输层异常的文本常带代理地址、DNS 解析器、errno 等内部拓扑信息；
-        # 它经 /api/settings/test 原样变成 HTTP 400 的 detail，等于给未授权方
-        # 免费侦察。细节只进服务端日志，回给调用方的永远是固定文案。
-        logger.warning("Failed to call Feishu webhook: %s", getattr(exc, "reason", None) or exc)
-        return False, WEBHOOK_UNREACHABLE_MESSAGE
+        # 它经 /api/settings/test 回给未授权方等于免费侦察。细节只进服务端日志，
+        # 回给调用方的永远是固定文案。
+        reason = getattr(exc, "reason", None)
+        timed_out = isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError)
+        logger.warning("Failed to call Feishu webhook: %s", reason or exc)
+        return WebhookDelivery(
+            False, WEBHOOK_UNREACHABLE_MESSAGE, "timeout" if timed_out else "transport"
+        )
 
     response_body: Any = None
     try:
@@ -198,27 +218,32 @@ def _post_webhook_text(webhook: str, message: str) -> tuple[bool, str]:
     if status_code >= 400:
         detail = f"Feishu webhook responded with {status_code}"
         logger.warning("%s: %s", detail, response_text[:200])
-        return False, detail
+        return WebhookDelivery(False, detail, "upstream")
 
     if not isinstance(response_body, dict):
         logger.warning("Webhook returned a non-JSON success response")
-        return False, "Webhook 返回格式不正确"
+        return WebhookDelivery(False, "Webhook 返回格式不正确", "upstream")
 
     business_code = response_body.get("code", response_body.get("StatusCode"))
     if business_code not in (0, "0"):
-        detail = str(
-            response_body.get("msg")
-            or response_body.get("StatusMessage")
-            or (
-                f"Feishu webhook business error: {business_code}"
-                if business_code is not None
-                else "Webhook 返回体缺少业务状态码"
-            )
+        if business_code is None:
+            logger.warning("Webhook response is missing a business status code")
+            return WebhookDelivery(False, "Webhook 返回体缺少业务状态码", "upstream")
+        # 远端 msg 属于第三方原文，不外泄：只回飞书错误码，细节留在服务端日志。
+        detail = f"飞书返回错误码 {business_code}"
+        logger.warning(
+            "Feishu webhook business failure: %s (%s)",
+            business_code,
+            response_body.get("msg") or response_body.get("StatusMessage") or "",
         )
-        logger.warning("Feishu webhook business failure: %s", detail)
-        return False, detail
+        return WebhookDelivery(False, detail, "business")
 
-    return True, "ok"
+    return WebhookDelivery(True, "ok")
+
+
+def _post_webhook_text(webhook: str, message: str) -> tuple[bool, str]:
+    """Tuple view of :func:`_deliver_webhook_text` used by the retry dispatcher."""
+    return _deliver_webhook_text(webhook, message).as_tuple()
 
 
 def _dispatch_webhook_text(webhook: str, message: str) -> tuple[bool, str]:
@@ -543,6 +568,11 @@ class ReminderService:
     def _handle_start(self, task: dict[str, Any], now: datetime, webhook: str) -> None:
         if task.get("start_notified"):
             return
+        # 全天任务的开始时刻被归一为当天 00:00，并不存在值得推送的"开始这一刻"。
+        # 这里直接跳过发送，也不写 start_notified=1：任务列表应如实显示"未发送"，
+        # 而不是被 stale 窗口伪造成"已发送"（见 database._STALE_FLAG_COLUMNS）。
+        if task.get("start_all_day"):
+            return
         start_at = _parse_datetime(task.get("start_at"))
         if not start_at or now < start_at:
             return
@@ -669,7 +699,7 @@ class ReminderService:
                     task_id, notification_type, notification_key, claim_token
                 )
 
-    def send_test_message(self, webhook: str) -> tuple[bool, str]:
+    def send_test_message(self, webhook: str) -> WebhookDelivery:
         timestamp = now_in_beijing().strftime("%Y-%m-%d %H:%M:%S")
         message = f"飞书任务提醒连通性测试（{timestamp}）"
-        return _post_webhook_text(webhook, message)
+        return _deliver_webhook_text(webhook, message)

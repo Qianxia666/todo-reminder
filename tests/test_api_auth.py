@@ -98,6 +98,12 @@ class LocalModeAuthTests(AppTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertNotIn("set-cookie", response.headers)
 
+    def test_missing_pages_get_no_csrf_cookie(self) -> None:
+        client = self.make_client()
+        response = client.get("/missing-page")
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn("set-cookie", response.headers)
+
     def test_cookie_alone_is_not_enough_for_any_api_route(self) -> None:
         client = self.make_client()
         client.get("/")  # hold the nonce, but never echo it
@@ -137,8 +143,10 @@ class LocalModeAuthTests(AppTestCase):
                 response = client.get("/api/tasks", headers={"origin": origin})
                 self.assertEqual(response.status_code, 200, response.text)
 
-    def test_configured_origins_and_trusted_proxy_survive_a_host_rewrite(self) -> None:
-        env = patch.dict(os.environ, {"TODO_ALLOWED_ORIGINS": "", "TODO_TRUST_PROXY": ""})
+    def test_configured_origins_survive_a_host_rewrite_and_forwarded_host_is_ignored(
+        self,
+    ) -> None:
+        env = patch.dict(os.environ, {"TODO_ALLOWED_ORIGINS": ""})
         env.start()
         self.addCleanup(env.stop)
 
@@ -155,11 +163,24 @@ class LocalModeAuthTests(AppTestCase):
         with patch.dict(os.environ, {"TODO_ALLOWED_ORIGINS": "todo.example.com"}):
             self.assertEqual(client.get("/api/tasks", headers=external).status_code, 200)
 
-        forwarded = {**external, "x-forwarded-host": "todo.example.com, proxy.internal"}
-        with patch.dict(os.environ, {"TODO_TRUST_PROXY": "1"}):
-            self.assertEqual(client.get("/api/tasks", headers=forwarded).status_code, 200)
-        # 没显式信任代理时，客户端伪造的 X-Forwarded-Host 必须被忽略
-        self.assertEqual(client.get("/api/tasks", headers=forwarded).status_code, 403)
+    def test_forged_forwarded_host_cannot_self_certify_an_origin(self) -> None:
+        # X-Forwarded-Host 由调用方提供：若能拿它替代 Host，任何攻击者都能让
+        # Origin 与"自己的 XFH"相等，从而自证同源、绕过整层校验。
+        env = patch.dict(os.environ, {"TODO_ALLOWED_ORIGINS": "", "TODO_TRUST_PROXY": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        client = self.primed_client("http://upstream.internal:8000")
+
+        for origin in ("https://evil.example", "https://todo.example.com"):
+            with self.subTest(origin=origin):
+                response = client.get(
+                    "/api/tasks",
+                    headers={
+                        "origin": origin,
+                        "x-forwarded-host": origin.split("://", 1)[1],
+                    },
+                )
+                self.assertEqual(response.status_code, 403, response.text)
 
     def test_refusals_still_carry_the_security_headers(self) -> None:
         client = self.make_client()

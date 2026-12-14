@@ -8,7 +8,13 @@
 ### 修复
 
 - 设置页无法清除 Webhook：`POST /api/settings` 新增 `clear_webhook`，掩码只在等于库内地址的精确掩码时表示「保持原值」（`app/main.py`）。
-- 反向代理改写 `Host` 导致 `/api/*` 全部 403：新增 `TODO_ALLOWED_ORIGINS` 与 `TODO_TRUST_PROXY`（`app/api_auth.py`）。
+- 反向代理改写 `Host` 导致 `/api/*` 全部 403：新增 `TODO_ALLOWED_ORIGINS`，反代部署时配置对外域名（`app/api_auth.py`）。
+- `TODO_TRUST_PROXY` 无条件采信 `X-Forwarded-Host`，可伪造同源 Origin 绕过校验：删除该信任路径（`app/api_auth.py`）。
+- 本地模式 CSRF：删除从未参与校验的进程级 nonce 字段，`todo_csrf` 只对 HTML 页面下发，不再发给 404/静态资源（`app/api_auth.py`）。
+- 旧库中的掩码（`http://` 或无 path 地址）回传即 422 导致整页设置无法保存：`SettingsUpdate.webhook_url` 不再在 pydantic 阶段校验，改为端点解析掩码/清除语义后再校验（`app/models.py`、`app/main.py`）。
+- `clear_webhook=true` 与非空 `webhook_url` 同时提交会静默清空、空 `webhook_url` 会静默清库：两者均改为 `400` 并提示使用 `clear_webhook`（`app/main.py`）。
+- 全天任务的开始提醒被 1 小时 stale 窗口吞掉却标记为已发送：全天任务不再发送开始提醒，`start_notified` 保持 `0`（`app/reminder.py`、`app/database.py`）。
+- `/api/settings/test` 把上游故障统一报成 400：传输超时改为 `504`、连接/上游失败改为 `502`，`detail` 不再包含远端原文（`app/main.py`、`app/reminder.py`）。
 - 改期会重置每日提醒状态导致当天重复推送：只有「每日提醒」开关翻转才重置（`app/main.py`）。
 - 每日提醒时间 `9:00` 被 422 拒绝：归一化为 `09:00`，非法值返回中文错误（`app/models.py`）。
 - Webhook 掩码把 query 计入 token 末 4 位：改为按 URL path 取末段（`app/main.py`）。

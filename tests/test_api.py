@@ -5,11 +5,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 from fastapi.testclient import TestClient
 
 from app import database
 from app.main import app
+from app.reminder import WebhookDelivery
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -310,6 +312,72 @@ class TaskApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400, response.text)
         self.assertEqual(database.get_settings()["webhook_url"], "")
 
+    def test_legacy_masked_webhook_urls_can_be_saved_back(self) -> None:
+        # 旧库可能存着 http:// 或缺少 path 的地址：GET 返回的掩码必须能原样回传，
+        # 否则整页设置会在 pydantic 阶段被判 422，用户连提前分钟数都改不了。
+        legacy_http = "http://open.feishu.cn/open-apis/bot/v2/hook/legacy-hook"
+        database.update_settings(legacy_http, 30, "09:00")
+        mask = self.client.get("/api/settings").json()["webhook_url"]
+        self.assertTrue(mask.startswith("http://open.feishu.cn/"), mask)
+        saved = self.client.post(
+            "/api/settings",
+            json={
+                "webhook_url": mask,
+                "deadline_notice_minutes": 15,
+                "daily_reminder_time": "08:00",
+            },
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(database.get_settings()["webhook_url"], legacy_http)
+        self.assertEqual(database.get_settings()["deadline_notice_minutes"], 15)
+
+        # 没有 path 的旧地址掩码只有 "****"，同样必须能回传保存。
+        database.update_settings("https://open.feishu.cn", 30, "09:00")
+        pathless_mask = self.client.get("/api/settings").json()["webhook_url"]
+        self.assertEqual(pathless_mask, "****")
+        saved = self.client.post(
+            "/api/settings",
+            json={
+                "webhook_url": pathless_mask,
+                "deadline_notice_minutes": 20,
+                "daily_reminder_time": "08:15",
+            },
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(database.get_settings()["webhook_url"], "https://open.feishu.cn")
+        self.assertEqual(database.get_settings()["deadline_notice_minutes"], 20)
+
+    def test_clear_webhook_conflicts_with_a_non_empty_url(self) -> None:
+        hook_id = "11112222-3333-4444-5555-666677778888"
+        body = {
+            "webhook_url": f"https://open.feishu.cn/open-apis/bot/v2/hook/{hook_id}",
+            "deadline_notice_minutes": 30,
+            "daily_reminder_time": "09:00",
+        }
+        self.assertEqual(self.client.post("/api/settings", json=body).status_code, 200)
+
+        response = self.client.post("/api/settings", json={**body, "clear_webhook": True})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(database.get_settings()["webhook_url"], body["webhook_url"])
+
+    def test_blank_webhook_without_clear_flag_cannot_silently_clear(self) -> None:
+        hook_id = "11112222-3333-4444-5555-666677778888"
+        body = {
+            "webhook_url": f"https://open.feishu.cn/open-apis/bot/v2/hook/{hook_id}",
+            "deadline_notice_minutes": 30,
+            "daily_reminder_time": "09:00",
+        }
+        self.assertEqual(self.client.post("/api/settings", json=body).status_code, 200)
+
+        # 文档说「留空 = 保持」，所以空串不能变成静默清库；要清必须显式声明。
+        response = self.client.post(
+            "/api/settings", json={**body, "webhook_url": "", "deadline_notice_minutes": 5}
+        )
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("clear_webhook", response.json()["detail"])
+        self.assertEqual(database.get_settings()["webhook_url"], body["webhook_url"])
+        self.assertEqual(database.get_settings()["deadline_notice_minutes"], 30)
+
     def test_connectivity_test_resolves_the_masked_webhook(self) -> None:
         hook_id = "11112222-3333-4444-5555-666677778888"
         hook = f"https://open.feishu.cn/open-apis/bot/v2/hook/{hook_id}"
@@ -326,12 +394,33 @@ class TaskApiTests(unittest.TestCase):
         )
         masked = self.client.get("/api/settings").json()["webhook_url"]
         with patch(
-            "app.main.reminder_service.send_test_message", return_value=(True, "测试消息已发送")
+            "app.main.reminder_service.send_test_message",
+            return_value=WebhookDelivery(True, "测试消息已发送"),
         ) as send:
             response = self.client.post("/api/settings/test", json={"webhook_url": masked})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertNotIn(hook_id, response.text)
         send.assert_called_once_with(hook)
+
+    def test_connectivity_test_maps_failures_to_http_statuses(self) -> None:
+        hook = "https://open.feishu.cn/open-apis/bot/v2/hook/connectivity"
+
+        upstream = HTTPError(hook, 503, "Service Unavailable", {}, None)
+        with patch("app.reminder._open_webhook_request", side_effect=upstream):
+            response = self.client.post("/api/settings/test", json={"webhook_url": hook})
+        self.assertEqual(response.status_code, 502, response.text)
+        self.assertNotIn("Service Unavailable", response.text)
+
+        timed_out = URLError(TimeoutError("timed out"))
+        with patch("app.reminder._open_webhook_request", side_effect=timed_out):
+            response = self.client.post("/api/settings/test", json={"webhook_url": hook})
+        self.assertEqual(response.status_code, 504, response.text)
+
+        business = WebhookDelivery(False, "飞书返回错误码 19021", "business")
+        with patch("app.main.reminder_service.send_test_message", return_value=business):
+            response = self.client.post("/api/settings/test", json={"webhook_url": hook})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json()["detail"], "飞书返回错误码 19021")
 
     def test_whitespace_only_title_is_rejected_for_direct_mutations(self) -> None:
         from fastapi import HTTPException

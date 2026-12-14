@@ -27,6 +27,7 @@ from .models import (
 )
 from .reminder import ReminderService
 from .timezone import BEIJING_TZ, ensure_beijing
+from .webhook_security import normalize_webhook_url
 
 logging.basicConfig(level=logging.INFO)
 
@@ -389,20 +390,48 @@ def read_settings() -> Settings:
     return _settings_view(database.get_settings())
 
 
-@app.post("/api/settings", response_model=Settings)
-def update_settings(payload: SettingsUpdate) -> Settings:
-    webhook_url = payload.webhook_url.strip()
-    if payload.clear_webhook:
-        # 显式清除：设置页勾选「清除 Webhook」才会走到这里；普通的「留空」
-        # 由前端回传掩码表示保持原值。
-        webhook_url = ""
-    elif _mask_matches_stored(webhook_url):
+def _resolve_webhook_url(raw: str, *, clear: bool) -> str:
+    """Turn the submitted field into the value to store, then validate it.
+
+    The response model only ever exposes a mask, so the value coming back is one
+    of: a fresh URL, the exact mask of the stored URL ("keep it"), an empty
+    string ("keep it", per the settings page), or empty + ``clear_webhook``
+    ("delete it"). Masks are resolved *before* validation because a legacy
+    ``http://`` or path-less stored URL produces a mask that would never pass
+    :func:`normalize_webhook_url` on its own.
+    """
+    value = raw.strip()
+    if clear:
+        if value:
+            raise HTTPException(
+                status_code=400,
+                detail="clear_webhook=true 时不能同时提交 webhook_url，请只保留其中一种语义",
+            )
+        return ""
+    if _mask_matches_stored(value):
         # 前端原样回传掩码 = "保持现有 webhook 不变"。
-        webhook_url = _stored_webhook_url()
-    elif WEBHOOK_URL_MASK_MARKER in webhook_url:
+        return _stored_webhook_url()
+    if WEBHOOK_URL_MASK_MARKER in value:
         # 既不是库内地址的精确掩码、也不是普通地址：多半是过期或伪造的掩码，
         # 写进库只会得到一个永远发不出去的 Webhook。
         raise HTTPException(status_code=400, detail="Webhook 掩码已失效，请重新输入完整地址")
+    if not value:
+        if _stored_webhook_url():
+            # 「留空 = 保持」不能被解释成「静默清空」：真要停用推送必须显式声明。
+            raise HTTPException(
+                status_code=400,
+                detail="Webhook 地址留空表示保持原值；如需停用推送请勾选「清除 Webhook」（clear_webhook=true）",
+            )
+        return ""
+    try:
+        return normalize_webhook_url(value, allow_blank=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/settings", response_model=Settings)
+def update_settings(payload: SettingsUpdate) -> Settings:
+    webhook_url = _resolve_webhook_url(payload.webhook_url, clear=payload.clear_webhook)
     return _settings_view(
         database.update_settings(
             webhook_url,
@@ -422,7 +451,16 @@ async def test_settings_connectivity(payload: WebhookTestRequest) -> dict[str, s
         raise HTTPException(status_code=400, detail="Webhook 掩码已失效，请重新输入完整地址")
     if not webhook:
         raise HTTPException(status_code=400, detail="Webhook 地址不能为空")
-    success, detail = await run_in_threadpool(reminder_service.send_test_message, webhook)
-    if not success:
-        raise HTTPException(status_code=400, detail=detail or "Webhook 测试失败")
+    result = await run_in_threadpool(reminder_service.send_test_message, webhook)
+    if not result.success:
+        # 失败阶段决定状态码：配置错误 / 飞书业务码非 0 是调用方可修正的 400；
+        # 传输超时是 504；连接失败与上游 4xx/5xx 是网关侧的 502。detail 只含
+        # 状态码或飞书错误码，远端原文只进服务端日志。
+        if result.failure == "timeout":
+            status_code = 504
+        elif result.failure in {"transport", "upstream"}:
+            status_code = 502
+        else:
+            status_code = 400
+        raise HTTPException(status_code=status_code, detail=result.detail or "Webhook 测试失败")
     return {"status": "ok", "message": "测试消息已成功发送到 Webhook"}

@@ -412,6 +412,30 @@ class StaleReminderExpiryTests(unittest.TestCase):
         assert updated is not None
         self.assertIsNone(updated["last_daily_notified"])
 
+    def test_all_day_start_is_not_retired_as_stale(self) -> None:
+        # 全天开始被归一为 00:00，清晨就会超出 1 小时窗口；它不发开始提醒，
+        # start_notified 必须保持 0，任务列表才能如实显示"未发送"。
+        task = database.create_task(
+            {
+                "title": "All-day task",
+                "description": None,
+                "start_at": "2026-07-19T00:00:00+08:00",
+                "start_all_day": 1,
+                "end_at": "2026-07-19T23:59:00+08:00",
+                "end_all_day": 1,
+                "daily_reminder": 0,
+            }
+        )
+
+        retired = database.expire_stale_notifications(self.WINDOW_SECONDS, now=self.NOW)
+
+        self.assertEqual(retired, 0)
+        updated = database.get_task(int(task["id"]))
+        self.assertIsNotNone(updated)
+        assert updated is not None
+        self.assertFalse(updated["start_notified"])
+        self.assertFalse(updated["end_notified"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -72,12 +72,17 @@ _TASK_UPDATE_COLUMNS = frozenset(
     }
 )
 
-# 「提醒已过期，标记为已处理」所涉及的列：(状态列, 判定未改期的日程列)。
+# 「提醒已过期，标记为已处理」所涉及的列：(状态列, 判定未改期的日程列, 是否跳过全天任务)。
 # 只覆盖受日程约束的 start / end；daily 的发送本来就以任务截止时间为上界，
 # 不存在任意晚发的窗口，因此这里刻意没有 daily 条目。
-_STALE_FLAG_COLUMNS: dict[str, tuple[str, str]] = {
-    "start": ("start_notified", "start_at"),
-    "end": ("end_notified", "end_at"),
+#
+# start 跳过全天任务：全天开始被归一为当天 00:00，1 小时 stale 窗口在清晨就会
+# 把它判成"过期"，从而在用户根本没收到提醒的情况下写上 start_notified=1。
+# 全天任务本来就不发开始提醒（app/reminder.py::_handle_start），这里也不标记，
+# 让任务列表如实显示"未发送"。
+_STALE_FLAG_COLUMNS: dict[str, tuple[str, str, bool]] = {
+    "start": ("start_notified", "start_at", True),
+    "end": ("end_notified", "end_at", False),
 }
 
 
@@ -235,7 +240,9 @@ def expire_stale_notifications(window_seconds: int, *, now: datetime | None = No
 
     ``daily`` intentionally has no entry in ``_STALE_FLAG_COLUMNS``: its send
     is already bounded by the task deadline, so there is no late-delivery
-    window to close.
+    window to close. ``start`` additionally skips all-day tasks, whose
+    normalized 00:00 start would otherwise be retired (and flagged as sent)
+    before the worker ever gets a chance to look at them.
 
     Returns the number of notification flags newly set to "handled".
     """
@@ -247,9 +254,10 @@ def expire_stale_notifications(window_seconds: int, *, now: datetime | None = No
     with closing(_connect()) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
-            for notified_column, schedule_column in _STALE_FLAG_COLUMNS.values():
-                # 两个列名都来自上方 _STALE_FLAG_COLUMNS 常量白名单，值走 ? 绑定，
-                # 因此这条 f-string 不含任何外部文本，不构成注入面。
+            for notified_column, schedule_column, skip_all_day in _STALE_FLAG_COLUMNS.values():
+                # 列名与固定条件都来自上方 _STALE_FLAG_COLUMNS 常量白名单，值走 ?
+                # 绑定，因此这条 f-string 不含任何外部文本，不构成注入面。
+                all_day_filter = " AND start_all_day = 0" if skip_all_day else ""
                 cursor = conn.execute(
                     f"""
                     UPDATE tasks
@@ -257,6 +265,7 @@ def expire_stale_notifications(window_seconds: int, *, now: datetime | None = No
                     WHERE {notified_column} = 0
                       AND {schedule_column} IS NOT NULL
                       AND {schedule_column} < ?
+                      {all_day_filter}
                     """,  # noqa: S608
                     (reference_iso, cutoff_iso),
                 )

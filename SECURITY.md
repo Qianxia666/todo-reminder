@@ -42,12 +42,16 @@
   浏览器端令牌只存 `sessionStorage`，关闭标签页即消失，不写 Cookie、不写
   `localStorage`（`static/api_client.js`）。
 - **本地模式**（未设置该变量）：只要求同源 CSRF 双提交。页面响应下发
-  `todo_csrf` cookie（`SameSite=Strict`，https 下加 `Secure`，`app/api_auth.py:142`），
-  前端把它的值回填到 `X-CSRF-Token` 头（`static/api_client.js`），两者不一致返回 `403`。
+  `todo_csrf` cookie（`SameSite=Strict`，https 下加 `Secure`，`app/api_auth.py`），
+  值为每次 HTML 页面响应随机生成的一次性 nonce；前端把它的值回填到 `X-CSRF-Token` 头
+  （`static/api_client.js`），服务端只比较 cookie 与请求头是否一致，不一致返回 `403`。
   这条 cookie **故意不加 `HttpOnly`**：双提交校验本身就要让 JS 读到它；
-  它只用于请求校验、不携带任何身份信息（理由写在 `app/api_auth.py:137`）。
-- **两种情况都拦跨站请求**：`Origin` 存在且 hostname 与 `Host` 不符、且不是回环地址时返回
-  `403`，`Origin: null` 也拒绝（`app/api_auth.py:93`）。
+  它只用于请求校验、不携带任何身份信息，服务端也不保存任何进程级秘密。
+- **两种情况都拦跨站请求**：`Origin` 存在且 hostname 与 `Host` 不符、也不在回环地址或
+  `TODO_ALLOWED_ORIGINS` 白名单内时返回 `403`，`Origin: null` 也拒绝。
+  反向代理改写了 `Host` 时，请显式配置 `TODO_ALLOWED_ORIGINS`；服务端**不采信
+  `X-Forwarded-Host`**，因为该头由客户端提供，采信它等于让请求自证同源、绕过本层校验
+  （`app/api_auth.py`）。
 - 未授权的 `/api/*` 响应同样带 CSP、`cache-control: no-store`、
   `x-content-type-options: nosniff`：鉴权层在安全头**内层**（`app/main.py:146-153` 有注释说明顺序）。
 
@@ -104,7 +108,10 @@
   与宿主机权限，不要把 `app/data/` 提交到仓库或放进公开备份。
 - 日志不会输出完整 Webhook URL，只记录错误类型与截断后的响应体
   （`app/reminder.py:147-172`）。
-- 没有账号体系，也就没有会话 Cookie、CSRF token 之类的东西。
+- 没有账号体系，也就没有会话 Cookie 或登录态；本地模式下只有一个不携带身份的
+  CSRF 双提交 nonce（见「威胁面 1」）。
+- `/api/settings/test` 的失败响应只给状态码或飞书错误码，不包含远端响应原文；
+  传输层异常细节只写服务端日志。
 - SQLite 开启 WAL（`app/database.py`），运行时会在数据目录生成 `-wal` / `-shm` 文件，
   备份时请一并处理。
 

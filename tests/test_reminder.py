@@ -9,7 +9,7 @@ from email.message import Message
 from pathlib import Path
 from typing import Self
 from unittest.mock import Mock, patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 from app import database
 from app.reminder import (
@@ -19,6 +19,7 @@ from app.reminder import (
     WebhookDispatcher,
     WebhookRetryPolicy,
     _build_webhook_payload,
+    _deliver_webhook_text,
     _feishu_signature,
     _parse_datetime,
     _parse_hhmm,
@@ -119,6 +120,18 @@ class ReminderLifecycleTests(unittest.TestCase):
             self.service._handle_start(
                 _task(start_notified=True),
                 datetime(2026, 7, 19, 10, 0, 0, tzinfo=BEIJING_TZ),
+                "https://example.com/hook",
+            )
+        send.assert_not_called()
+
+    def test_all_day_start_reminder_is_skipped(self) -> None:
+        # 全天开始归一为 00:00，没有值得推送的"开始这一刻"；也不应把
+        # start_notified 置 1（发送状态由任务列表如实展示）。
+        task = _task(start_at="2026-07-19T00:00:00+08:00", start_all_day=True)
+        with patch.object(self.service, "_send_task_notification") as send:
+            self.service._handle_start(
+                task,
+                datetime(2026, 7, 19, 12, 0, tzinfo=BEIJING_TZ),
                 "https://example.com/hook",
             )
         send.assert_not_called()
@@ -408,7 +421,32 @@ class WebhookResponseTests(unittest.TestCase):
                 "https://open.feishu.cn/open-apis/bot/v2/hook/test", "hello"
             )
         self.assertFalse(success)
-        self.assertEqual(detail, "invalid")
+        # 远端原文（msg）不外泄，只回飞书错误码
+        self.assertEqual(detail, "飞书返回错误码 19001")
+        self.assertNotIn("invalid", detail)
+
+    def test_failure_stage_is_classified_for_http_and_transport_errors(self) -> None:
+        hook = "https://open.feishu.cn/open-apis/bot/v2/hook/test"
+        upstream = HTTPError(hook, 500, "boom", {}, None)
+        with patch("app.reminder._open_webhook_request", side_effect=upstream):
+            result = _deliver_webhook_text(hook, "hello")
+        self.assertFalse(result.success)
+        self.assertEqual(result.failure, "upstream")
+        self.assertNotIn("boom", result.detail)
+
+        with patch(
+            "app.reminder._open_webhook_request",
+            side_effect=URLError(TimeoutError("timed out")),
+        ):
+            result = _deliver_webhook_text(hook, "hello")
+        self.assertEqual(result.failure, "timeout")
+
+        with patch(
+            "app.reminder._open_webhook_request",
+            side_effect=URLError("connection refused"),
+        ):
+            result = _deliver_webhook_text(hook, "hello")
+        self.assertEqual(result.failure, "transport")
 
     def test_accepts_successful_feishu_response(self) -> None:
         with patch(
@@ -601,6 +639,34 @@ class StaleReminderWindowTests(unittest.TestCase):
         assert updated is not None
         self.assertTrue(updated["start_notified"])
         self.assertTrue(updated["end_notified"])
+
+    def test_run_once_keeps_all_day_start_unnotified(self) -> None:
+        # 全天任务的 00:00 开始时刻早已超出 1 小时 stale 窗口，但它本就不发开始
+        # 提醒，因此不能被 stale 逻辑伪造成"已发送"。
+        task = database.create_task(
+            {
+                "title": "All day",
+                "description": None,
+                "start_at": "2026-07-19T00:00:00+08:00",
+                "start_all_day": 1,
+                "end_at": "2026-07-19T23:59:00+08:00",
+                "end_all_day": 1,
+                "daily_reminder": 0,
+            }
+        )
+
+        with (
+            patch("app.reminder.now_in_beijing", return_value=self.NOW),
+            patch.object(self.service, "_send_task_notification") as send,
+        ):
+            self.service.run_once()
+
+        send.assert_not_called()
+        updated = database.get_task(int(task["id"]))
+        self.assertIsNotNone(updated)
+        assert updated is not None
+        self.assertFalse(updated["start_notified"])
+        self.assertFalse(updated["end_notified"])
 
     def test_run_once_still_pushes_a_reminder_inside_the_window(self) -> None:
         task = database.create_task(

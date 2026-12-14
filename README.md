@@ -109,8 +109,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `TODO_API_TOKEN` | 空 | 空 = 本地模式（同源 CSRF 双提交）；有值 = 令牌模式，`/api/*` 必须携带 Bearer 或 `X-API-Token`。 |
-| `TODO_ALLOWED_ORIGINS` | 空 | 反向代理改写 `Host` 时额外放行的 Origin，逗号分隔，支持 `https://todo.example.com` 或纯 host；留空则只认 `Host` 与回环地址。 |
-| `TODO_TRUST_PROXY` | 关闭 | 设为 `1`/`true`/`yes`/`on` 时用 `X-Forwarded-Host` 的首个值参与 Origin 比对，仅限可信反代之后启用。 |
+| `TODO_ALLOWED_ORIGINS` | 空 | 反向代理改写 `Host` 时必须在这里配置对外域名（逗号分隔，支持 `https://todo.example.com` 或纯 host）；留空则只认 `Host` 与回环地址。服务端不采信 `X-Forwarded-Host`。 |
 | `TODO_FEISHU_WEBHOOK_SECRET` | 空 | 飞书机器人「签名校验」密钥；配置后每条推送附带 `timestamp` + `sign`，只从环境变量读取。 |
 | `TODO_ALLOWED_WEBHOOK_HOSTS` | 空 | 追加允许的 Webhook 域名，逗号分隔，支持 `*.example.com` 通配。 |
 | `TODO_ALLOW_PRIVATE_WEBHOOK_HOSTS` | 关闭 | 设为 `1`/`true`/`yes`/`on` 才允许 Webhook 指向内网、环回或保留 IP 字面量。 |
@@ -146,7 +145,7 @@ environment:
 
 **时间线页 `/tasks`**：按开始时间从早到晚排列，圆点表示开始、短横表示截止，可手动刷新。
 
-**Webhook 掩码**：`GET /api/settings` 只返回 `https://open.feishu.cn/.../****abcd` 形式的掩码与 `webhook_configured` 布尔值，明文不出服务端。前端输入框留空表示沿用已保存地址；把掩码原样回传时，服务端会解引用库里的真实地址，不会把掩码写回数据库。需要真正清除地址时，提交 `clear_webhook: true` 与空 `webhook_url`（设置页对应「清除 Webhook」勾选）。
+**Webhook 掩码**：`GET /api/settings` 只返回 `https://open.feishu.cn/.../****abcd` 形式的掩码与 `webhook_configured` 布尔值，明文不出服务端。前端输入框留空表示沿用已保存地址；把掩码原样回传时，服务端会解引用库里的真实地址，不会把掩码写回数据库。需要真正清除地址时，提交 `clear_webhook: true` 与空 `webhook_url`（设置页对应「清除 Webhook」勾选）；已保存地址却只提交空 `webhook_url`（未带 `clear_webhook`）会返回 `400` 并提示使用该开关，两者同时提交也返回 `400`。
 
 **令牌模式**：页面加载时若接口返回 401/403，会弹出令牌输入框；令牌只写入 `sessionStorage`，关闭标签页即失效，不写 Cookie 或 `localStorage`。轮换令牌 = 改 `TODO_API_TOKEN` 并重启。
 
@@ -168,7 +167,7 @@ environment:
 | `DELETE` | `/api/tasks/{id}` | 令牌 / CSRF | 删除任务，成功返回 `204` |
 | `GET` | `/api/settings` | 令牌 / CSRF | 读取提醒设置，Webhook 为掩码 |
 | `POST` | `/api/settings` | 令牌 / CSRF | 保存 Webhook、提前分钟数、每日时间；三个字段均必填 |
-| `POST` | `/api/settings/test` | 令牌 / CSRF | 发送一条测试消息，失败返回 `400` 与原因 |
+| `POST` | `/api/settings/test` | 令牌 / CSRF | 发送一条测试消息：配置或飞书业务码错误返回 `400`，传输超时 `504`，连接/上游失败 `502` |
 | `GET` | `/static/*` | 无 | 静态资源，响应带 `Cache-Control: no-store` |
 
 请求体字段见 `app/models.py`：任务包含 `title`（1–200 字）、`description`（≤2000 字）、`start_at`、`start_all_day`、`end_at`、`end_all_day`、`daily_reminder`；设置包含 `webhook_url`、`deadline_notice_minutes`（`1`–`10080`）、`daily_reminder_time`（`HH:MM`）。
@@ -186,7 +185,7 @@ python -c "import json; from app.main import app; print(json.dumps(app.openapi()
 - **发送成功判定**：除了要求 HTTP 状态码小于 400，还要求响应是 JSON 对象且 `code`（或 `StatusCode`）为 `0`；HTTP 200 但业务失败不会被标记为已发送。
 - **凭据比较**：API Token 与 CSRF token 都用 `hmac.compare_digest` 做常量时间比较；缺失返回 401（令牌模式附 `WWW-Authenticate: Bearer`），不匹配返回 403。
 - **本地模式的边界**：CSRF 双提交只证明请求来自能读取本站 cookie 的客户端，不识别用户；任何能连到端口的客户端都可以先取 cookie 再读写任务与设置。需要真正的访问控制时请设置 `TODO_API_TOKEN`。
-- **跨站拦截**：`Origin` 存在时，其 hostname 必须等于 `Host` 或属于 `127.0.0.1` / `localhost` / `::1`；`Origin: null` 一律拒绝。
+- **跨站拦截**：`Origin` 存在时，其 hostname 必须等于 `Host`、属于 `127.0.0.1` / `localhost` / `::1`，或命中 `TODO_ALLOWED_ORIGINS`；`Origin: null` 一律拒绝。反代改写 `Host` 时请配置 `TODO_ALLOWED_ORIGINS`——`X-Forwarded-Host` 由客户端提供，服务端不采信。
 - **响应头**：全站统一 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store`，以及不含 `unsafe-inline` / `unsafe-eval` / 第三方源的 CSP。
 - **敏感数据**：`GET/POST /api/settings` 只返回掩码 Webhook，`TODO_FEISHU_WEBHOOK_SECRET` 不落库、不出现在响应里；日志不打印完整 Webhook URL。
 - **明确没有的能力**：没有多用户、角色、会话登录，也没有内置限流；Webhook 以明文存于 SQLite；重试熔断计数器在进程内存中，多 worker 部署时各进程独立计数。需要限流或多租户请在反向代理层实现。
@@ -356,8 +355,7 @@ The application does not read `.env` itself (there is no `python-dotenv`). `dock
 | Variable | Default | Description |
 | --- | --- | --- |
 | `TODO_API_TOKEN` | empty | Empty = local mode with same-origin CSRF; set = token mode, every `/api/*` call needs Bearer or `X-API-Token`. |
-| `TODO_ALLOWED_ORIGINS` | empty | Extra origins accepted when a reverse proxy rewrites `Host`, comma-separated, `https://todo.example.com` or a bare host; empty means only `Host` and loopback origins. |
-| `TODO_TRUST_PROXY` | off | Set to `1`/`true`/`yes`/`on` to compare `Origin` against the first `X-Forwarded-Host` value; only behind a trusted proxy. |
+| `TODO_ALLOWED_ORIGINS` | empty | Extra origins accepted when a reverse proxy rewrites `Host`; comma-separated, `https://todo.example.com` or a bare host; empty means only `Host` and loopback origins. Configure this behind a reverse proxy — `X-Forwarded-Host` is never trusted. |
 | `TODO_FEISHU_WEBHOOK_SECRET` | empty | Signing secret for the Feishu bot; when set, pushes include `timestamp` and `sign`. Environment only, never stored. |
 | `TODO_ALLOWED_WEBHOOK_HOSTS` | empty | Extra allowed webhook hosts, comma-separated; `*.example.com` wildcards work. |
 | `TODO_ALLOW_PRIVATE_WEBHOOK_HOSTS` | off | Set to `1`/`true`/`yes`/`on` to allow private, loopback or reserved IP literals. |
@@ -393,7 +391,7 @@ environment:
 
 **Timeline (`/tasks`)** — tasks ordered by start time, with a dot for the start and a dash for the deadline, plus a manual refresh button.
 
-**Webhook masking** — `GET /api/settings` returns a masked URL such as `https://open.feishu.cn/.../****abcd` plus a `webhook_configured` flag; the plaintext never leaves the server. Leaving the input empty keeps the stored URL, and echoing the mask back makes the server resolve the real value rather than overwrite it. To actually remove the URL, send `clear_webhook: true` with an empty `webhook_url` (the "clear webhook" checkbox in the settings panel).
+**Webhook masking** — `GET /api/settings` returns a masked URL such as `https://open.feishu.cn/.../****abcd` plus a `webhook_configured` flag; the plaintext never leaves the server. Leaving the input empty keeps the stored URL, and echoing the mask back makes the server resolve the real value rather than overwrite it. To actually remove the URL, send `clear_webhook: true` with an empty `webhook_url` (the "clear webhook" checkbox in the settings panel); sending an empty `webhook_url` without `clear_webhook` while a URL is stored returns `400` pointing at that flag, and sending both returns `400` as well.
 
 **Token mode** — on a 401/403 the page shows a token prompt. The token is kept in `sessionStorage` only: it disappears when the tab closes and is never written to cookies or `localStorage`. Rotating the token means changing `TODO_API_TOKEN` and restarting.
 
@@ -415,7 +413,7 @@ Pages and static assets are anonymous; every `/api/*` route goes through the aut
 | `DELETE` | `/api/tasks/{id}` | token / CSRF | Delete a task; returns `204` |
 | `GET` | `/api/settings` | token / CSRF | Read settings; webhook is masked |
 | `POST` | `/api/settings` | token / CSRF | Save webhook, lead minutes and daily time; all three required |
-| `POST` | `/api/settings/test` | token / CSRF | Send a test message; `400` with a reason on failure |
+| `POST` | `/api/settings/test` | token / CSRF | Send a test message: `400` for config / Feishu business errors, `504` on timeout, `502` when the connection or upstream fails |
 | `GET` | `/static/*` | none | Static assets, served with `Cache-Control: no-store` |
 
 Request fields are defined in `app/models.py`: tasks take `title` (1–200 chars), `description` (max 2000), `start_at`, `start_all_day`, `end_at`, `end_all_day` and `daily_reminder`; settings take `webhook_url`, `deadline_notice_minutes` (`1`–`10080`) and `daily_reminder_time` (`HH:MM`).
@@ -433,7 +431,7 @@ python -c "import json; from app.main import app; print(json.dumps(app.openapi()
 - **Success criteria** — besides an HTTP status below 400, the response must be a JSON object with `code` (or `StatusCode`) equal to `0`. An HTTP 200 with a business error is never marked as sent.
 - **Credential comparison** — the API token and CSRF nonce are compared with `hmac.compare_digest`; a missing credential yields 401 (with `WWW-Authenticate: Bearer` in token mode), a mismatch 403.
 - **Limits of local mode** — the CSRF double submit only proves the caller can read a first-party cookie; it does not identify a user. Any client that can reach the port can fetch the cookie and then read or write tasks and settings. Set `TODO_API_TOKEN` when you need real access control.
-- **Cross-site rejection** — when `Origin` is present its hostname must match `Host` or be `127.0.0.1` / `localhost` / `::1`; `Origin: null` is always rejected.
+- **Cross-site rejection** — when `Origin` is present its hostname must match `Host`, be `127.0.0.1` / `localhost` / `::1`, or be listed in `TODO_ALLOWED_ORIGINS`; `Origin: null` is always rejected. Configure `TODO_ALLOWED_ORIGINS` when a reverse proxy rewrites `Host` — `X-Forwarded-Host` is caller-supplied and never trusted.
 - **Response headers** — every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and a CSP without `unsafe-inline`, `unsafe-eval` or third-party origins.
 - **Sensitive data** — settings responses contain only the masked webhook, `TODO_FEISHU_WEBHOOK_SECRET` is never stored or returned, and logs never print a full webhook URL.
 - **What is absent** — no multi-user model, no roles, no session login and no built-in rate limiting; the webhook is stored in plaintext in SQLite; the retry breaker lives in process memory, so multiple workers count independently. Put rate limiting and multi-tenancy in a reverse proxy if you need them.
