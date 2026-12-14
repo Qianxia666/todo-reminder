@@ -81,6 +81,7 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 
 _WEBHOOK_OPENER = build_opener(_NoRedirectHandler())
 MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024
+WEBHOOK_RESPONSE_CHUNK_BYTES = 8 * 1024
 # 失败 detail 会经 /api/settings/test 回到调用方。传输层异常的 str(exc) 里常含
 # 代理地址、DNS 服务器、errno 等内部拓扑，故对外只回固定文案，真实异常只写
 # 服务端日志。
@@ -105,6 +106,33 @@ class WebhookDelivery:
 
 def _open_webhook_request(request: Request):
     return _WEBHOOK_OPENER.open(request, timeout=WEBHOOK_TIMEOUT_SECONDS)
+
+
+def _read_webhook_body(stream: Any) -> bytes:
+    """读取 Webhook 响应体，最多 ``MAX_WEBHOOK_RESPONSE_BYTES + 1`` 字节。
+
+    ``urllib`` 的 ``timeout`` 只是单次 socket 操作超时：对端若每隔几秒才吐
+    一个字节，``read()`` 能远超超时持续阻塞，把唯一的调度线程钉死。真实响应
+    都带 ``read1``，这里按块读取并检查总截止时间，让一次投递有硬上界；
+    只实现 ``read`` 的测试桩/自定义流保持原来的单次读取语义。
+    """
+    limit = MAX_WEBHOOK_RESPONSE_BYTES + 1
+    read1 = getattr(stream, "read1", None)
+    if read1 is None:
+        return stream.read(limit)
+
+    deadline = time.monotonic() + WEBHOOK_TIMEOUT_SECONDS
+    chunks: list[bytes] = []
+    total = 0
+    while total < limit:
+        if time.monotonic() > deadline:
+            raise TimeoutError("Webhook response exceeded the read deadline")
+        chunk = read1(min(WEBHOOK_RESPONSE_CHUNK_BYTES, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
 
 
 def _validated_webhook_url(webhook: str) -> str | None:
@@ -182,7 +210,7 @@ def _deliver_webhook_text(webhook: str, message: str) -> WebhookDelivery:
     try:
         with _open_webhook_request(request) as response:
             status_code = getattr(response, "status", response.getcode())
-            response_bytes = response.read(MAX_WEBHOOK_RESPONSE_BYTES + 1)
+            response_bytes = _read_webhook_body(response)
             if len(response_bytes) > MAX_WEBHOOK_RESPONSE_BYTES:
                 logger.warning("Webhook response exceeded %s bytes", MAX_WEBHOOK_RESPONSE_BYTES)
                 return WebhookDelivery(False, "Webhook 返回内容过大", "upstream")
@@ -191,7 +219,7 @@ def _deliver_webhook_text(webhook: str, message: str) -> WebhookDelivery:
     except HTTPError as exc:
         status_code = exc.code
         try:
-            response_bytes = exc.read(MAX_WEBHOOK_RESPONSE_BYTES + 1)
+            response_bytes = _read_webhook_body(exc)
         except (HTTPProtocolException, OSError) as read_error:
             # 错误响应体被截断/连接中断时 read() 会抛 IncompleteRead 等
             # HTTPException，不在外层 except 的覆盖范围内；这里必须兜住，
@@ -361,7 +389,11 @@ class WebhookDispatcher:
         spent = 0.0
         detail = "ok"
         for attempt in range(1, policy.max_attempts + 1):
+            started_at = self._clock()
             success, detail = sender(webhook, message)
+            # 预算必须计入 I/O 耗时：只统计 sleep 时，一次慢投递会让后续重试
+            # 落在 claim 窗口之外，下一轮 worker 认领同一提醒后重复推送。
+            spent += max(0.0, self._clock() - started_at)
             if success:
                 self._record_success()
                 return True, detail
@@ -611,12 +643,21 @@ class ReminderService:
             notice_point = start_at
         if now < notice_point:
             return
+        # 实际剩余时间可能远小于配置的提前量（worker 停机后恢复、任务刚创建等），
+        # 此时继续写「提前 N 分钟」与事实相反；按真实剩余时间改写文案。
+        remaining_minutes = (end_at - now).total_seconds() / 60
+        if remaining_minutes <= 0:
+            lead_label = "已到期"
+        elif remaining_minutes < lead_minutes:
+            lead_label = f"剩余 {math.ceil(remaining_minutes)} 分钟"
+        else:
+            lead_label = f"提前 {lead_minutes} 分钟"
         message = _build_message(
             "【任务截止提醒】",
             [
                 ("任务", task["title"]),
                 ("截止时间", _format_task_time(task, "end")),
-                ("提前提醒", f"{lead_minutes} 分钟"),
+                ("提前提醒", lead_label),
                 ("备注", _format_description(task)),
             ],
             "如已完成，请同步更新状态。",

@@ -160,6 +160,8 @@ def init_db() -> None:
         _ensure_column(conn, "settings", "daily_reminder_time", "TEXT NOT NULL DEFAULT '09:00'")
         _ensure_column(conn, "reminder_claims", "claim_token", "TEXT NOT NULL DEFAULT ''")
 
+        _normalize_legacy_timestamp_offsets(conn)
+
         conn.executescript(
             """
             CREATE INDEX IF NOT EXISTS idx_tasks_start_at ON tasks(start_at);
@@ -186,6 +188,30 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition
     columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
     if column not in columns:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def _normalize_legacy_timestamp_offsets(conn: sqlite3.Connection) -> None:
+    """把历史遗留的无时区时间戳补成 ``+08:00``。
+
+    早期版本按字面量写入 ``2026-12-14T09:00``。SQLite 的 ``julianday()`` 把
+    这种字符串当成 UTC，而 :func:`ensure_beijing` 把 naive 值当北京时间，
+    两者差 8 小时：stale 窗口会整体偏移，重启后旧提醒仍会被补推。
+    这里一次性迁移，让 SQL 比较与 Python 侧语义一致。
+    """
+    for column in ("start_at", "end_at"):
+        # 列名来自上面的字面量元组，值不含外部输入，不构成注入面。
+        conn.execute(
+            f"""
+            UPDATE tasks
+            SET {column} = {column} || '+08:00'
+            WHERE {column} IS NOT NULL
+              AND length({column}) > 10
+              AND substr({column}, 11) NOT LIKE '%+%'
+              AND substr({column}, 11) NOT LIKE '%-%'
+              AND substr({column}, 11) NOT LIKE '%Z%'
+              AND substr({column}, 11) NOT LIKE '%z%'
+            """  # noqa: S608
+        )
 
 
 def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:

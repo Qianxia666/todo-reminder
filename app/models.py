@@ -37,7 +37,9 @@ def _normalize_optional_text(value: object) -> str | None:
 def _normalize_boundary(value: datetime, all_day: bool, *, is_end: bool) -> datetime:
     normalized = ensure_beijing(value)
     if not all_day:
-        return normalized
+        # 入库时会截断到分钟（main._normalize_datetime），校验阶段必须先对齐，
+        # 否则 10:00:45 / 10:00:30 这种「入库后相等」的输入会被误判为倒序。
+        return normalized.replace(second=0, microsecond=0)
     return normalized.replace(
         hour=23 if is_end else 0,
         minute=59 if is_end else 0,
