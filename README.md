@@ -27,7 +27,7 @@
 - **两种鉴权模式** — `TODO_API_TOKEN` 为空时使用同源 CSRF 双提交（`todo_csrf` cookie + `X-CSRF-Token` 头）；有值时全部 `/api/*` 必须携带 `Authorization: Bearer` 或 `X-API-Token`，比较走 `hmac.compare_digest`。
 - **统一北京时间** — 存储、调度、比较与前端展示统一使用 `Asia/Shanghai`；无时区的输入按北京时间解释，全天任务归一为 `00:00` / `23:59`，与宿主机时区无关。
 - **零构建前端** — `static/` 下是原生 HTML / CSS / ES Module，无打包步骤；`/` 为任务管理工作台，`/tasks` 为按开始时间排序的时间线。
-- **Docker 与自动迁移** — 镜像基于 `python:3.11-slim`，以 uid 10001 非 root 运行，数据卷挂在 `/app/app/data`；SQLite 启动时按 `SCHEMA_VERSION = 2` 自动补列、补索引，不丢旧数据。
+- **Docker 与自动迁移** — 镜像基于 `python:3.11-slim`，以 uid 10001 非 root 运行，数据卷挂在 `/app/app/data`；SQLite 启动时按 `SCHEMA_VERSION = 3` 自动补列、补索引，不丢旧数据。
 
 ### 工作原理
 
@@ -54,14 +54,14 @@ flowchart LR
 
 | 类型 | 触发条件 | 次数 |
 | --- | --- | --- |
-| 开始提醒 | `now >= start_at` 且 `start_notified = 0` | 每任务 1 次 |
+| 开始提醒 | `start_all_day = 0`，`now >= start_at` 且 `start_notified = 0` | 每任务 1 次 |
 | 截止提醒 | 存在 `end_at`，`now >= end_at - 提前分钟数`，且 `end_notified = 0` | 每任务 1 次 |
 | 每日提醒 | 开启 `daily_reminder`，已过 `start_at`，未超过 `end_at`，已到当日设定时间，且 `last_daily_notified` 不是今天 | 每天 1 次 |
 
 几个实现细节：
 
-- 开始/截止提醒若已错过超过 `TODO_STALE_REMINDER_WINDOW_SECONDS`（默认 3600 秒），会被标记为已处理而不是补发，避免停机后集中轰炸；每日提醒本身以截止时间为上界，不做额外过期处理。
-- 修改开始或截止时间会重置对应标志并清理该类提醒的旧认领；任一时间变化或切换每日提醒都会重置 `last_daily_notified`。每日认领 key 绑定当时的日程快照，改期后旧 key 不再匹配。
+- 开始/截止提醒若已错过超过 `TODO_STALE_REMINDER_WINDOW_SECONDS`（默认 3600 秒），会被标记为已处理而不是补发，避免停机后集中轰炸；这类提醒同时写入 `start_skipped` / `end_skipped`，任务列表显示「已过期未发送」而不是「已推送」。每日提醒本身以截止时间为上界，不做额外过期处理。全天任务不发开始提醒。
+- 修改开始或截止时间会重置对应标志（含跳过标记）并清理该类提醒的旧认领；只有切换每日提醒开关才重置 `last_daily_notified`，改期不重置（每日认领 key 绑定当时的日程快照，改期后旧 key 自然失效）。
 - 失败时释放认领，下一轮可再次尝试；发送成功但进程在写回标志前崩溃，认领过期后仍可能重发一次，因此语义是 at-least-once。
 
 ### 快速开始
@@ -273,7 +273,7 @@ A self-hosted reminder service for individuals and small teams. You write tasks 
 - **Two auth modes** — with `TODO_API_TOKEN` empty, the API relies on same-origin double-submit CSRF (`todo_csrf` cookie plus `X-CSRF-Token`); with a token set, every `/api/*` request needs `Authorization: Bearer` or `X-API-Token`, compared via `hmac.compare_digest`.
 - **One time zone** — storage, scheduling, comparisons and display all use `Asia/Shanghai`. Naive input is interpreted as Beijing time, all-day tasks are normalized to `00:00` / `23:59`, and the host time zone is irrelevant.
 - **Build-free frontend** — plain HTML, CSS and ES modules under `static/`, no bundler. `/` is the task workspace and `/tasks` is a timeline sorted by start time.
-- **Docker and automatic migrations** — a `python:3.11-slim` image running as uid 10001, with the data volume mounted at `/app/app/data`; SQLite applies column and index migrations at boot (`SCHEMA_VERSION = 2`) without dropping data.
+- **Docker and automatic migrations** — a `python:3.11-slim` image running as uid 10001, with the data volume mounted at `/app/app/data`; SQLite applies column and index migrations at boot (`SCHEMA_VERSION = 3`) without dropping data.
 
 ### How it works
 
@@ -300,14 +300,14 @@ Each tick retires stale reminders before selecting candidates:
 
 | Type | Trigger | Frequency |
 | --- | --- | --- |
-| Start | `now >= start_at` and `start_notified = 0` | once per task |
+| Start | `start_all_day = 0`, `now >= start_at`, and `start_notified = 0` | once per task |
 | Deadline | `end_at` exists, `now >= end_at - lead minutes`, and `end_notified = 0` | once per task |
 | Daily | `daily_reminder` enabled, past `start_at`, not past `end_at`, daily time reached, and `last_daily_notified` is not today | once per day |
 
 Implementation notes:
 
-- Start and deadline reminders older than `TODO_STALE_REMINDER_WINDOW_SECONDS` (default one hour) are marked handled instead of delivered, so a restart does not flush a backlog. Daily reminders are already bounded by the task deadline.
-- Changing the start or deadline resets only the affected flag and clears matching claims; any schedule change or toggling the daily switch also resets `last_daily_notified`. The daily claim key embeds the schedule snapshot, so an old schedule cannot fire after a reschedule.
+- Start and deadline reminders older than `TODO_STALE_REMINDER_WINDOW_SECONDS` (default one hour) are marked handled instead of delivered, so a restart does not flush a backlog. They also set `start_skipped` / `end_skipped`, so the task list shows "expired, not sent" rather than "sent". Daily reminders are already bounded by the task deadline. All-day tasks never send a start reminder.
+- Changing the start or deadline resets only the affected flags (including the skip marker) and clears matching claims; only toggling the daily switch resets `last_daily_notified` — a reschedule does not, because the daily claim key embeds the schedule snapshot and the old key stops matching.
 - A failed delivery releases its claim for the next tick. If the process dies after Feishu accepted a message but before the flag is written, that reminder can be sent once more — the semantics are at-least-once.
 
 ### Quick start

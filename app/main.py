@@ -303,8 +303,10 @@ def _build_task_mutation(
 
     if reset_start:
         payload["start_notified"] = 0
+        payload["start_skipped"] = 0
     if reset_end:
         payload["end_notified"] = 0
+        payload["end_skipped"] = 0
     if reset_daily:
         payload["last_daily_notified"] = None
 

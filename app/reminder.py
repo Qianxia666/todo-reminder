@@ -190,11 +190,19 @@ def _deliver_webhook_text(webhook: str, message: str) -> WebhookDelivery:
             response_text = response_bytes.decode(encoding, errors="replace")
     except HTTPError as exc:
         status_code = exc.code
-        response_bytes = exc.read(MAX_WEBHOOK_RESPONSE_BYTES + 1)
-        if len(response_bytes) > MAX_WEBHOOK_RESPONSE_BYTES:
-            response_text = "<response too large>"
+        try:
+            response_bytes = exc.read(MAX_WEBHOOK_RESPONSE_BYTES + 1)
+        except (HTTPProtocolException, OSError) as read_error:
+            # 错误响应体被截断/连接中断时 read() 会抛 IncompleteRead 等
+            # HTTPException，不在外层 except 的覆盖范围内；这里必须兜住，
+            # 否则协议异常会穿透成 500。
+            logger.warning("Failed to read webhook error body: %s", read_error)
+            response_text = "<body unreadable>"
         else:
-            response_text = response_bytes.decode("utf-8", errors="replace")
+            if len(response_bytes) > MAX_WEBHOOK_RESPONSE_BYTES:
+                response_text = "<response too large>"
+            else:
+                response_text = response_bytes.decode("utf-8", errors="replace")
         detail = f"Feishu webhook responded with {status_code}"
         logger.warning("%s: %s", detail, response_text[:200])
         return WebhookDelivery(False, detail, "upstream")

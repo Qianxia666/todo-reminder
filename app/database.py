@@ -53,7 +53,7 @@ def _env_int(name: str, default: int, *, minimum: int) -> int:
 SQLITE_TIMEOUT_SECONDS = _env_float("TODO_SQLITE_TIMEOUT_SECONDS", 30.0, minimum=0.1)
 SQLITE_BUSY_TIMEOUT_MS = _env_int("TODO_SQLITE_BUSY_TIMEOUT_MS", 30000, minimum=0)
 NotificationType = Literal["start", "end", "daily"]
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 TaskMutation = Callable[[Mapping[str, Any]], tuple[dict[str, Any], Sequence[NotificationType]]]
 
@@ -67,22 +67,28 @@ _TASK_UPDATE_COLUMNS = frozenset(
         "end_all_day",
         "start_notified",
         "end_notified",
+        "start_skipped",
+        "end_skipped",
         "daily_reminder",
         "last_daily_notified",
     }
 )
 
-# 「提醒已过期，标记为已处理」所涉及的列：(状态列, 判定未改期的日程列, 是否跳过全天任务)。
+# 「提醒已过期，标记为已处理」所涉及的列：
+# (已处理状态列, 跳过标记列, 判定未改期的日程列, 是否跳过全天任务)。
 # 只覆盖受日程约束的 start / end；daily 的发送本来就以任务截止时间为上界，
 # 不存在任意晚发的窗口，因此这里刻意没有 daily 条目。
+#
+# skip 标记把「真的推送过」和「过期未推送」区分开：两者都要求不再发送，
+# 但列表必须如实显示，不能让用户以为提醒已经送达。
 #
 # start 跳过全天任务：全天开始被归一为当天 00:00，1 小时 stale 窗口在清晨就会
 # 把它判成"过期"，从而在用户根本没收到提醒的情况下写上 start_notified=1。
 # 全天任务本来就不发开始提醒（app/reminder.py::_handle_start），这里也不标记，
 # 让任务列表如实显示"未发送"。
-_STALE_FLAG_COLUMNS: dict[str, tuple[str, str, bool]] = {
-    "start": ("start_notified", "start_at", True),
-    "end": ("end_notified", "end_at", False),
+_STALE_FLAG_COLUMNS: dict[str, tuple[str, str, str, bool]] = {
+    "start": ("start_notified", "start_skipped", "start_at", True),
+    "end": ("end_notified", "end_skipped", "end_at", False),
 }
 
 
@@ -118,6 +124,8 @@ def init_db() -> None:
                 end_all_day INTEGER NOT NULL DEFAULT 0,
                 start_notified INTEGER NOT NULL DEFAULT 0,
                 end_notified INTEGER NOT NULL DEFAULT 0,
+                start_skipped INTEGER NOT NULL DEFAULT 0,
+                end_skipped INTEGER NOT NULL DEFAULT 0,
                 daily_reminder INTEGER NOT NULL DEFAULT 0,
                 last_daily_notified TEXT,
                 created_at TEXT NOT NULL,
@@ -147,6 +155,8 @@ def init_db() -> None:
         # reference them. Older databases otherwise fail during application boot.
         _ensure_column(conn, "tasks", "daily_reminder", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "tasks", "last_daily_notified", "TEXT")
+        _ensure_column(conn, "tasks", "start_skipped", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "tasks", "end_skipped", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "settings", "daily_reminder_time", "TEXT NOT NULL DEFAULT '09:00'")
         _ensure_column(conn, "reminder_claims", "claim_token", "TEXT NOT NULL DEFAULT ''")
 
@@ -189,6 +199,8 @@ def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
         "end_all_day": bool(row["end_all_day"]),
         "start_notified": bool(row["start_notified"]),
         "end_notified": bool(row["end_notified"]),
+        "start_skipped": bool(row["start_skipped"]),
+        "end_skipped": bool(row["end_skipped"]),
         "daily_reminder": bool(row["daily_reminder"]),
         "last_daily_notified": row["last_daily_notified"],
         "created_at": row["created_at"],
@@ -222,7 +234,7 @@ def list_tasks_for_reminders() -> list[dict[str, Any]]:
             FROM tasks
             WHERE (start_notified = 0 AND start_all_day = 0)
                OR (end_notified = 0 AND end_at IS NOT NULL)
-               OR (daily_reminder = 1 AND (end_at IS NULL OR end_at >= ?))
+               OR (daily_reminder = 1 AND (end_at IS NULL OR julianday(end_at) >= julianday(?)))
             ORDER BY start_at, COALESCE(end_at, start_at), id
             """,
             (now_minute_iso,),
@@ -254,17 +266,22 @@ def expire_stale_notifications(window_seconds: int, *, now: datetime | None = No
     with closing(_connect()) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
-            for notified_column, schedule_column, skip_all_day in _STALE_FLAG_COLUMNS.values():
+            for (
+                notified_column,
+                skipped_column,
+                schedule_column,
+                skip_all_day,
+            ) in _STALE_FLAG_COLUMNS.values():
                 # 列名与固定条件都来自上方 _STALE_FLAG_COLUMNS 常量白名单，值走 ?
                 # 绑定，因此这条 f-string 不含任何外部文本，不构成注入面。
                 all_day_filter = " AND start_all_day = 0" if skip_all_day else ""
                 cursor = conn.execute(
                     f"""
                     UPDATE tasks
-                    SET {notified_column} = 1, updated_at = ?
+                    SET {notified_column} = 1, {skipped_column} = 1, updated_at = ?
                     WHERE {notified_column} = 0
                       AND {schedule_column} IS NOT NULL
-                      AND {schedule_column} < ?
+                      AND julianday({schedule_column}) < julianday(?)
                       {all_day_filter}
                     """,  # noqa: S608
                     (reference_iso, cutoff_iso),
@@ -292,6 +309,8 @@ def create_task(data: dict[str, Any]) -> dict[str, Any]:
         **data,
         "start_notified": 0,
         "end_notified": 0,
+        "start_skipped": 0,
+        "end_skipped": 0,
         "daily_reminder": int(bool(data.get("daily_reminder", 0))),
         "last_daily_notified": None,
         "created_at": now_iso,

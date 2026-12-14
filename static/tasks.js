@@ -10,8 +10,10 @@ const text = {
     endLabel: "\u622a\u6b62",
     endUnset: "\u672a\u8bbe\u7f6e",
     startSent: "\u5f00\u59cb\u63d0\u9192\u5df2\u53d1\u9001",
+    startSkipped: "\u5f00\u59cb\u63d0\u9192\u5df2\u8fc7\u671f\u672a\u53d1\u9001",
     startPending: "\u7b49\u5f85\u5f00\u59cb\u63d0\u9192",
     endSent: "\u622a\u6b62\u63d0\u9192\u5df2\u53d1\u9001",
+    endSkipped: "\u622a\u6b62\u63d0\u9192\u5df2\u8fc7\u671f\u672a\u53d1\u9001",
     endPending: "\u7b49\u5f85\u622a\u6b62\u63d0\u9192",
     endMissing: "\u672a\u8bbe\u7f6e\u622a\u6b62\u63d0\u9192",
     daily: "\u6bcf\u65e5\u63d0\u9192",
@@ -185,13 +187,17 @@ function renderTimelineItem(task) {
         : "";
     const startBadge = task.start_all_day
         ? `<span class="badge muted">\u5168\u5929\u4efb\u52a1\u4e0d\u63a8\u9001\u5f00\u59cb\u63d0\u9192</span>`
-        : task.start_notified
-          ? `<span class="badge success">${text.startSent}</span>`
-          : `<span class="badge pending">${text.startPending}</span>`;
+        : task.start_skipped
+          ? `<span class="badge muted">${text.startSkipped}</span>`
+          : task.start_notified
+            ? `<span class="badge success">${text.startSent}</span>`
+            : `<span class="badge pending">${text.startPending}</span>`;
     const endBadge = task.end_at
-        ? task.end_notified
-            ? `<span class="badge success">${text.endSent}</span>`
-            : `<span class="badge pending">${text.endPending}</span>`
+        ? task.end_skipped
+            ? `<span class="badge muted">${text.endSkipped}</span>`
+            : task.end_notified
+              ? `<span class="badge success">${text.endSent}</span>`
+              : `<span class="badge pending">${text.endPending}</span>`
         : `<span class="badge muted">${text.endMissing}</span>`;
     const reminderLabel = task.daily_reminder ? text.daily : text.single;
 

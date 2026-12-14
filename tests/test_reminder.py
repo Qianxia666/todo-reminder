@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from datetime import datetime, time
 from email.message import Message
+from http.client import IncompleteRead
 from pathlib import Path
 from typing import Self
 from unittest.mock import Mock, patch
@@ -447,6 +448,22 @@ class WebhookResponseTests(unittest.TestCase):
         ):
             result = _deliver_webhook_text(hook, "hello")
         self.assertEqual(result.failure, "transport")
+
+    def test_unreadable_error_body_is_reported_as_upstream_failure(self) -> None:
+        """错误响应体被截断时 read() 抛 IncompleteRead，不能穿透成 500。"""
+        hook = "https://open.feishu.cn/open-apis/bot/v2/hook/test"
+
+        class _TruncatedHTTPError(HTTPError):
+            def read(self, amt=None):
+                raise IncompleteRead(b"partial")
+
+        upstream = _TruncatedHTTPError(hook, 502, "bad gateway", {}, None)
+        with patch("app.reminder._open_webhook_request", side_effect=upstream):
+            result = _deliver_webhook_text(hook, "hello")
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.failure, "upstream")
+        self.assertNotIn("partial", result.detail)
 
     def test_accepts_successful_feishu_response(self) -> None:
         with patch(

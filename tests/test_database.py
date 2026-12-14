@@ -406,11 +406,28 @@ class StaleReminderExpiryTests(unittest.TestCase):
         assert stale is not None
         self.assertTrue(stale["start_notified"])
         self.assertTrue(stale["end_notified"])
+        # 被退休不等于真的推送过，列表要能如实显示「已过期未发送」。
+        self.assertTrue(stale["start_skipped"])
+        self.assertTrue(stale["end_skipped"])
         fresh = database.get_task(fresh_id)
         self.assertIsNotNone(fresh)
         assert fresh is not None
         self.assertFalse(fresh["start_notified"])
         self.assertFalse(fresh["end_notified"])
+        self.assertFalse(fresh["start_skipped"])
+        self.assertFalse(fresh["end_skipped"])
+
+    def test_stale_window_compares_instants_not_strings(self) -> None:
+        # 03:56 UTC == 11:56 北京，距 NOW 仅 4 分钟，不能被 1 小时窗口退休。
+        task_id = self._create_task("2026-07-19T03:56:00+00:00", "2026-07-19T05:00:00+00:00")
+
+        retired = database.expire_stale_notifications(self.WINDOW_SECONDS, now=self.NOW)
+
+        self.assertEqual(retired, 0)
+        task = database.get_task(task_id)
+        self.assertIsNotNone(task)
+        assert task is not None
+        self.assertFalse(task["start_notified"])
 
     def test_retired_reminders_never_reach_the_worker_list(self) -> None:
         self._create_task("2026-07-18T10:00:00+08:00", "2026-07-19T10:59:00+08:00")

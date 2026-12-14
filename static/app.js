@@ -94,8 +94,10 @@ const uiText = {
     },
     badges: {
         startDone: "已推送开始提醒",
+        startSkipped: "开始提醒已过期未发送",
         startPending: "等待开始提醒",
         endDone: "已推送结束提醒",
+        endSkipped: "结束提醒已过期未发送",
         endPending: "等待截止提醒",
         endMissing: "未设置截止提醒",
     },
@@ -324,14 +326,18 @@ function renderTasks() {
 function renderBadges(task) {
     const start = task.start_all_day
         ? `<span class="badge muted">全天任务不推送开始提醒</span>`
-        : task.start_notified
-          ? `<span class="badge success">${uiText.badges.startDone}</span>`
-          : `<span class="badge pending">${uiText.badges.startPending}</span>`;
+        : task.start_skipped
+          ? `<span class="badge muted">${uiText.badges.startSkipped}</span>`
+          : task.start_notified
+            ? `<span class="badge success">${uiText.badges.startDone}</span>`
+            : `<span class="badge pending">${uiText.badges.startPending}</span>`;
     let end = `<span class="badge muted">${uiText.badges.endMissing}</span>`;
     if (task.end_at) {
-        end = task.end_notified
-            ? `<span class="badge success">${uiText.badges.endDone}</span>`
-            : `<span class="badge pending">${uiText.badges.endPending}</span>`;
+        end = task.end_skipped
+            ? `<span class="badge muted">${uiText.badges.endSkipped}</span>`
+            : task.end_notified
+              ? `<span class="badge success">${uiText.badges.endDone}</span>`
+              : `<span class="badge pending">${uiText.badges.endPending}</span>`;
     }
     return `${start}${end}`;
 }

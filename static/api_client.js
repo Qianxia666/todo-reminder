@@ -71,11 +71,27 @@ export async function apiFetch(input, init) {
     /* 401 = 没带凭证，403 = 凭证不对（含 CSRF 双提交不匹配、跨站 Origin）。
        两种都必须把输入框顶出来，否则用户只看到"什么都没发生"。 */
     if (response.status === 401) {
-        openGate("此部署已开启接口鉴权，请粘贴访问令牌后重试。");
+        const detail = await readErrorDetail(response);
+        if (detail.includes("csrf")) {
+            /* 本地模式不校验令牌，缺的是 CSRF cookie；再让用户粘贴令牌只会死循环。 */
+            openGate("页面凭证已失效，请刷新页面（F5）后重试。");
+        } else {
+            openGate("此部署已开启接口鉴权，请粘贴访问令牌后重试。");
+        }
     } else if (response.status === 403) {
         openGate("令牌无效或已撤销，请重新粘贴访问令牌。");
     }
     return response;
+}
+
+/* 只窥探错误体、不消费原响应：调用方仍能正常读取 body。 */
+async function readErrorDetail(response) {
+    try {
+        const payload = await response.clone().json();
+        return typeof payload?.detail === "string" ? payload.detail : "";
+    } catch {
+        return "";
+    }
 }
 
 /* 把「输入访问令牌」的界面接上：节点全部可缺省，页面没放这块 UI 时静默跳过。 */

@@ -147,6 +147,8 @@ class Task(TaskBase):
     id: int
     start_notified: bool
     end_notified: bool
+    start_skipped: bool = False
+    end_skipped: bool = False
     last_daily_notified: date | None = None
     created_at: datetime
     updated_at: datetime

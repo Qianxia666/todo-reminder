@@ -20,6 +20,10 @@
 - Webhook 掩码把 query 计入 token 末 4 位：改为按 URL path 取末段（`app/main.py`）。
 - 截止提醒可能早于任务开始时间：提醒点改为 `max(start_at, end_at - lead)`（`app/reminder.py`）。
 - 时间线页失败时吞掉后端 `detail`：复用与主页面一致的错误解析（`static/tasks.js`）。
+- 上游错误响应体读取失败（截断/连接中断）时 `IncompleteRead` 穿透成 500：错误体读取纳入协议异常兜底（`app/reminder.py`）。
+- 被 stale 窗口退休的提醒在列表里显示成「已推送」：新增 `start_skipped` / `end_skipped`，显示「已过期未发送」（`app/database.py`、`app/models.py`、`static/app.js`、`static/tasks.js`，`SCHEMA_VERSION = 3`）。
+- 本地模式下 CSRF cookie 丢失时错误提示「需要访问令牌」且无法自愈：按 401 响应体区分 `missing csrf token`，提示刷新页面（`static/api_client.js`）。
+- 库里带非 `+08:00` 偏移的日程被 stale 窗口误判过期：时间比较改用 `julianday()`（`app/database.py`）。
 
 ## [1.0.0] - 2026-12-11
 
