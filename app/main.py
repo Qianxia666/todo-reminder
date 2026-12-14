@@ -217,6 +217,15 @@ def _prepare_task_payload(
     data: Mapping[str, Any], *, existing: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
     merged = {**(existing or {}), **dict(data)}
+    # 布尔开关不能用 bool(None) 兜底：显式 null 会被静默当成 false，全天任务
+    # 降级成 00:00 定时任务、每日提醒被关掉，还会被判定为「改期」而清空已发送
+    # 状态。null 在这里没有合法语义，直接拒绝比猜测意图安全。
+    for flag in ("start_all_day", "end_all_day", "daily_reminder"):
+        if flag in data and data[flag] is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"字段 {flag} 不能为 null，请传 true 或 false",
+            )
     required_fields = ["title", "start_at", "start_all_day"]
     for field in required_fields:
         if merged.get(field) in (None, ""):
