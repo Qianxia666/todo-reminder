@@ -4,4 +4,4 @@ httpx==0.29.0
 pytest==9.2.0
 # Pinned so a ruff upgrade cannot silently widen/narrow the lint gate.
 # Keep in sync with pyproject.toml [tool.ruff].lint.select.
-ruff==0.17.7
+ruff==0.17.8
