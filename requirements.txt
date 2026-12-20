@@ -1,4 +1,4 @@
-fastapi==0.166.0
+fastapi==0.168.2
 uvicorn[standard]==0.56.0
 pydantic==2.14.4
 tzdata==2026.6  # 2026-12-11 选版：本机 .venv 已装 2026.6 且 pip index 显示 LATEST=2026.6；纯 py3 wheel(Requires-Python>=2) 兼容 Python 3.11.2；时区数据更新需显式改这一行（勿回退为范围约束）
